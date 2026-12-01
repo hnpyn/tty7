@@ -2512,32 +2512,39 @@ impl Element for TerminalElement {
             let round_w = (geom.cell_width.as_f32() * scale).round().max(1.);
             let round_h = (geom.line_height.as_f32() * scale).round().max(1.);
             for img in &placed_images {
-                let span_cols = if img.cols > 0 {
-                    img.cols as f32
-                } else {
-                    (img.width_px as f32 / round_w).round().max(1.)
-                };
-                let span_rows = if img.rows > 0 {
-                    img.rows as f32
-                } else {
-                    (img.height_px as f32 / round_h).round().max(1.)
-                };
-                let screen_row =
-                    img.anchor_row - snap.history_size as i64 + snap.display_offset as i64;
-                // Fully above or below the viewport: nothing visible to paint.
-                if screen_row + span_rows as i64 <= 0 || screen_row >= geom.rows as i64 {
+                let Some(layout) = direct_image_layout(
+                    img,
+                    snap.history_size,
+                    snap.display_offset,
+                    &geom,
+                    scale,
+                    (round_w, round_h),
+                    bounds,
+                ) else {
                     continue;
-                }
+                };
                 if !image_store.claim_for_paint(img) {
                     continue;
                 }
-                let top = geom.origin.y + geom.line_height * screen_row as f32;
-                let left = geom.origin.x + geom.cell_width * img.anchor_col as f32;
-                let bounds = Bounds {
-                    origin: point(left, top),
-                    size: size(geom.cell_width * span_cols, geom.line_height * span_rows),
+                let paint_img = |window: &mut Window| {
+                    let _ = window.paint_image(
+                        layout.image_bounds,
+                        Corners::default(),
+                        img.data.clone(),
+                        0,
+                        false,
+                    );
                 };
-                let _ = window.paint_image(bounds, Corners::default(), img.data.clone(), 0, false);
+                if let Some(clip_bounds) = layout.clip_bounds {
+                    window.with_content_mask(
+                        Some(ContentMask {
+                            bounds: clip_bounds,
+                        }),
+                        paint_img,
+                    );
+                } else {
+                    paint_img(window);
+                }
             }
             // Kitty Unicode placeholder runs (`U=1` virtual placements). Each
             // merged run paints the full aspect-ratio-fitted image clipped to
@@ -2661,6 +2668,109 @@ fn drag_overshoot(y: Pixels, bounds: Bounds<Pixels>, line_height: Pixels) -> f32
     } else {
         0.
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DirectImageLayout {
+    image_bounds: Bounds<Pixels>,
+    clip_bounds: Option<Bounds<Pixels>>,
+}
+
+/// Compute destination bounds and optional GPU scissor clip for a direct
+/// (`U=0`) kitty graphics placement, honoring `x/y/w/h` source cropping,
+/// `X/Y` sub-cell pixel offsets, and single-dimension `c=`/`r=` aspect ratios.
+fn direct_image_layout(
+    img: &super::images::PlacedImage,
+    history_size: usize,
+    display_offset: i32,
+    geom: &CellGeom,
+    scale: f32,
+    device_cell: (f32, f32),
+    viewport_bounds: Bounds<Pixels>,
+) -> Option<DirectImageLayout> {
+    if img.width_px == 0 || img.height_px == 0 {
+        return None;
+    }
+    if img.src_x >= img.width_px || img.src_y >= img.height_px {
+        return None;
+    }
+    let avail_w = img.width_px - img.src_x;
+    let avail_h = img.height_px - img.src_y;
+    let sw = if img.src_w == 0 {
+        avail_w
+    } else {
+        img.src_w.min(avail_w)
+    };
+    let sh = if img.src_h == 0 {
+        avail_h
+    } else {
+        img.src_h.min(avail_h)
+    };
+
+    let cell_w = geom.cell_width.as_f32();
+    let line_h = geom.line_height.as_f32();
+    if cell_w <= 0. || line_h <= 0. || !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let (round_w, round_h) = device_cell;
+    let (span_cols, span_rows) = match (img.cols > 0, img.rows > 0) {
+        (true, true) => (img.cols as f32, img.rows as f32),
+        (true, false) => {
+            let c = img.cols as f32;
+            let r = (c * cell_w) * (sh as f32 / sw as f32) / line_h;
+            (c, r.max(1. / round_h))
+        }
+        (false, true) => {
+            let r = img.rows as f32;
+            let c = (r * line_h) * (sw as f32 / sh as f32) / cell_w;
+            (c.max(1. / round_w), r)
+        }
+        (false, false) => (
+            (sw as f32 / round_w).round().max(1.),
+            (sh as f32 / round_h).round().max(1.),
+        ),
+    };
+
+    let screen_row = img.anchor_row - history_size as i64 + display_offset as i64;
+    let offset_x = (img.cell_x as f32 / scale).min(cell_w);
+    let offset_y = (img.cell_y as f32 / scale).min(line_h);
+    let dst_left = geom.origin.x.as_f32() + cell_w * img.anchor_col as f32 + offset_x;
+    let dst_top = geom.origin.y.as_f32() + line_h * screen_row as f32 + offset_y;
+    let dst_w = cell_w * span_cols;
+    let dst_h = line_h * span_rows;
+    let dst_bounds = Bounds {
+        origin: point(px(dst_left), px(dst_top)),
+        size: size(px(dst_w), px(dst_h)),
+    };
+    let clip_bounds = dst_bounds.intersect(&viewport_bounds);
+    if clip_bounds.is_empty() {
+        return None;
+    }
+
+    let is_cropped = img.src_x != 0 || img.src_y != 0 || sw != img.width_px || sh != img.height_px;
+    if !is_cropped {
+        return Some(DirectImageLayout {
+            image_bounds: dst_bounds,
+            clip_bounds: None,
+        });
+    }
+
+    let scale_x = dst_w / sw as f32;
+    let scale_y = dst_h / sh as f32;
+    let image_bounds = Bounds {
+        origin: point(
+            px(dst_left - img.src_x as f32 * scale_x),
+            px(dst_top - img.src_y as f32 * scale_y),
+        ),
+        size: size(
+            px(img.width_px as f32 * scale_x),
+            px(img.height_px as f32 * scale_y),
+        ),
+    };
+    Some(DirectImageLayout {
+        image_bounds,
+        clip_bounds: Some(clip_bounds),
+    })
 }
 
 #[cfg(test)]
@@ -5038,5 +5148,165 @@ mod tests {
             );
             assert!(segment_has_room_after(&row[..1], 0, 1, false));
         }
+    }
+
+    #[test]
+    fn direct_image_layout_handles_crop_slices_offsets_and_aspect() {
+        let mut raw = tty7_core::core::kitty_graphics::Image {
+            id: 1,
+            number: 0,
+            placement: 0,
+            width: 1,
+            height: 1,
+            cols: 0,
+            rows: 0,
+            data: vec![0xff, 0, 0, 0xff],
+            format: tty7_core::core::kitty_graphics::WireFormat::Rgba,
+            compressed: false,
+            display: true,
+            unicode_placeholder: false,
+        };
+        let (data, _, _) = crate::terminal::images::decode(&mut raw).unwrap();
+        let geom = CellGeom {
+            origin: point(px(10.), px(20.)),
+            cell_width: px(8.),
+            line_height: px(16.),
+            cols: 120,
+            rows: 40,
+        };
+        let viewport = Bounds {
+            origin: geom.origin,
+            size: size(px(120. * 8.), px(40. * 16.)),
+        };
+        let base_img =
+            |cols, rows, src_x, src_y, src_w, src_h| crate::terminal::images::PlacedImage {
+                data: data.clone(),
+                anchor_row: 8,
+                anchor_col: 10,
+                width_px: 615,
+                height_px: 423,
+                cols,
+                rows,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                cell_x: 0,
+                cell_y: 0,
+                id: 1,
+                number: 0,
+                placement: 1,
+                painted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+
+        // Uncropped direct placement stays on the fast path (no content mask).
+        let uncropped = direct_image_layout(
+            &base_img(20, 10, 0, 0, 0, 0),
+            0,
+            0,
+            &geom,
+            2.,
+            (16., 32.),
+            viewport,
+        )
+        .unwrap();
+        assert_eq!(uncropped.clip_bounds, None);
+        assert_eq!(uncropped.image_bounds.origin, point(px(90.), px(148.)));
+        assert_eq!(uncropped.image_bounds.size, size(px(160.), px(160.)));
+
+        // `herdr`-style r=1 row slices (`y=0,h=22` on row 8 and `y=22,h=22` on row 9)
+        // must project to the exact same full-image origin and clip to adjacent rows.
+        let slice0 = direct_image_layout(
+            &base_img(66, 1, 0, 0, 615, 22),
+            0,
+            0,
+            &geom,
+            2.,
+            (16., 32.),
+            viewport,
+        )
+        .unwrap();
+        let mut s1 = base_img(66, 1, 0, 22, 615, 22);
+        s1.anchor_row = 9;
+        let slice1 = direct_image_layout(&s1, 0, 0, &geom, 2., (16., 32.), viewport).unwrap();
+        assert!(
+            (slice0.image_bounds.origin.y.as_f32() - slice1.image_bounds.origin.y.as_f32()).abs()
+                < 1e-3
+        );
+        assert!((slice0.image_bounds.size.height.as_f32() - 423. * (16. / 22.)).abs() < 1e-2);
+        assert_eq!(
+            slice0.clip_bounds.unwrap(),
+            Bounds {
+                origin: point(px(90.), px(148.)),
+                size: size(px(66. * 8.), px(16.)),
+            }
+        );
+        assert_eq!(
+            slice1.clip_bounds.unwrap(),
+            Bounds {
+                origin: point(px(90.), px(164.)),
+                size: size(px(66. * 8.), px(16.)),
+            }
+        );
+
+        // Single-dimension `c=` / `r=` derive the omitted dimension from aspect ratio.
+        let mut wide = base_img(20, 0, 0, 0, 0, 0);
+        wide.width_px = 400;
+        wide.height_px = 200;
+        let wide_layout =
+            direct_image_layout(&wide, 0, 0, &geom, 2., (16., 32.), viewport).unwrap();
+        assert_eq!(wide_layout.clip_bounds, None);
+        assert!((wide_layout.image_bounds.size.width.as_f32() - 160.).abs() < 1e-3);
+        assert!((wide_layout.image_bounds.size.height.as_f32() - 80.).abs() < 1e-3);
+
+        let mut tall = base_img(0, 5, 0, 0, 0, 0);
+        tall.width_px = 200;
+        tall.height_px = 400;
+        let tall_layout =
+            direct_image_layout(&tall, 0, 0, &geom, 2., (16., 32.), viewport).unwrap();
+        assert!((tall_layout.image_bounds.size.width.as_f32() - 40.).abs() < 1e-3);
+        assert!((tall_layout.image_bounds.size.height.as_f32() - 80.).abs() < 1e-3);
+
+        // `src_w=0` extends to right edge and oversized `src_h` clamps to remaining height.
+        let tail = direct_image_layout(
+            &base_img(10, 1, 15, 400, 0, 999),
+            0,
+            0,
+            &geom,
+            2.,
+            (16., 32.),
+            viewport,
+        )
+        .unwrap();
+        assert!((tail.image_bounds.size.width.as_f32() - 80. * (615. / 600.)).abs() < 1e-2);
+        assert!((tail.image_bounds.size.height.as_f32() - 16. * (423. / 23.)).abs() < 1e-2);
+
+        // Sub-cell `X/Y` offsets convert from device pixels using `scale` and clamp to one cell.
+        let mut shifted = base_img(10, 5, 0, 0, 0, 0);
+        shifted.cell_x = 6; // 3 logical px at scale 2
+        shifted.cell_y = 100; // clamped to line_height (16 logical px)
+        let shifted_layout =
+            direct_image_layout(&shifted, 0, 0, &geom, 2., (16., 32.), viewport).unwrap();
+        assert_eq!(shifted_layout.image_bounds.origin, point(px(93.), px(164.)));
+
+        // Out-of-bounds crop origin or fully offscreen placement returns None cleanly.
+        assert_eq!(
+            direct_image_layout(
+                &base_img(10, 1, 700, 0, 10, 10),
+                0,
+                0,
+                &geom,
+                2.,
+                (16., 32.),
+                viewport
+            ),
+            None
+        );
+        let mut offscreen = base_img(10, 2, 0, 0, 0, 0);
+        offscreen.anchor_row = 50;
+        assert_eq!(
+            direct_image_layout(&offscreen, 0, 0, &geom, 2., (16., 32.), viewport),
+            None
+        );
     }
 }
