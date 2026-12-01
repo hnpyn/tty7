@@ -9,9 +9,7 @@ pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 const HEADER: usize = 5;
 
 /// Kept at 6 so this build stays wire-compatible with upstream v6 remote
-/// `tty7-server` binaries (which are fetched from GitHub releases by dialect).
-/// `Image` flag bits are additive, `ImageDelete::decode` accepts both 9-byte
-/// legacy and 13-byte frames, and `PlaceImage` is only emitted by newer peers.
+/// `tty7-server` binaries. Kitty graphics additions ride [`FEATURE_KITTY_V2`].
 pub const PROTOCOL_VERSION: u32 = 6;
 
 pub const FEATURE_PANE_OWNER: &str = "pane-owner";
@@ -49,6 +47,21 @@ pub const FEATURE_UPDATE_SERVER: &str = "update-server";
 /// and drops the connection.
 pub const FEATURE_SIZE_LEASE: &str = "size-lease";
 
+/// The peer understands kitty-graphics additions that a v6 client must not see
+/// on the wire: `DaemonMsg::PlaceImage` (kind 64), image flag bits `0x02`
+/// (`a=t` transmit-only) and `0x04` (`U=1`), and `ImageDelete` frames longer
+/// than the legacy 9 bytes.
+///
+/// Old v6 clients return `InvalidData` and tear the socket down on kind 64.
+/// They also treat image `frame[29] != 0` as "zlib compressed", so an
+/// uncompressed frame that sets only `0x02` or `0x04` is fed to `miniz_oxide`
+/// and comes out as a corrupt image. Those bytes are therefore sent only after
+/// the client has echoed this feature on its opening `Spawn` / `Attach` /
+/// `Observe`. The echo itself is omitted unless the client already saw the
+/// feature in the daemon's hello, so an old server still receives the legacy
+/// tuple it knows how to decode.
+pub const FEATURE_KITTY_V2: &str = "kitty-v2";
+
 /// What a [`ClientMsg::Lease`] asks. The first two are an observer's, the last
 /// two the controller's; each side's are ignored from the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +98,7 @@ impl DaemonVersion {
             FEATURE_RESTORE_SCROLLBACK.to_string(),
             FEATURE_UPDATE_SERVER.to_string(),
             FEATURE_SIZE_LEASE.to_string(),
+            FEATURE_KITTY_V2.to_string(),
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());
@@ -885,15 +899,22 @@ pub enum ClientMsg {
         workspace: Option<String>,
         restore: Option<RestoreFrom>,
         allow_remote_clipboard_write: bool,
+        /// Capability names this client can accept. Empty unless the daemon
+        /// already advertised them — an old server rejects a longer tuple.
+        client_features: Vec<String>,
     },
     Attach {
         pane_id: u64,
         size: WinSize,
         allow_remote_clipboard_write: bool,
+        /// See [`ClientMsg::Spawn::client_features`].
+        client_features: Vec<String>,
     },
     Observe {
         pane_id: u64,
         size: WinSize,
+        /// See [`ClientMsg::Spawn::client_features`].
+        client_features: Vec<String>,
     },
     Input(Vec<u8>),
     SendInput {
@@ -943,6 +964,8 @@ pub enum ClientMsg {
         cwd: Option<PathBuf>,
         size: WinSize,
         spec: Box<NativeSshSpec>,
+        /// See [`ClientMsg::Spawn::client_features`].
+        client_features: Vec<String>,
     },
     AuthResponse {
         request_id: u64,
@@ -1245,6 +1268,10 @@ struct OwnedSpawn {
     restore: Option<RestoreFrom>,
     #[serde(default)]
     allow_remote_clipboard_write: bool,
+    /// Ignored by daemons that predate [`FEATURE_KITTY_V2`]. Serde drops unknown
+    /// fields, so an old server still spawns the pane.
+    #[serde(default)]
+    client_features: Vec<String>,
 }
 
 /// "This pane replaces one that died with the daemon."
@@ -1269,26 +1296,28 @@ pub struct RestoreFrom {
 }
 
 impl ClientMsg {
+    /// Whether this opening message echoed `name`. See [`DaemonVersion::has_feature`].
+    pub(crate) fn has_feature(&self, name: &str) -> bool {
+        let features = match self {
+            ClientMsg::Spawn {
+                client_features, ..
+            }
+            | ClientMsg::Attach {
+                client_features, ..
+            }
+            | ClientMsg::Observe {
+                client_features, ..
+            }
+            | ClientMsg::SpawnNativeSsh {
+                client_features, ..
+            } => client_features,
+            _ => return false,
+        };
+        features.iter().any(|feature| feature == name)
+    }
+
     pub fn encode<W: Write>(&self, w: &mut W) -> io::Result<()> {
         match self {
-            ClientMsg::Spawn {
-                cwd,
-                size,
-                shell: None,
-                owner: None,
-                workspace: None,
-                restore: None,
-                allow_remote_clipboard_write: false,
-            } => write_frame(w, kind::SPAWN, &to_json(&(cwd, size))?),
-            ClientMsg::Spawn {
-                cwd,
-                size,
-                shell: shell @ Some(_),
-                owner: None,
-                workspace: None,
-                restore: None,
-                allow_remote_clipboard_write: false,
-            } => write_frame(w, kind::SPAWN_SHELL, &to_json(&(cwd, size, shell))?),
             ClientMsg::Spawn {
                 cwd,
                 size,
@@ -1297,30 +1326,74 @@ impl ClientMsg {
                 workspace,
                 restore,
                 allow_remote_clipboard_write,
-            } => write_frame(
-                w,
-                kind::SPAWN_OWNED,
-                &to_json(&OwnedSpawn {
-                    cwd: cwd.clone(),
-                    size: *size,
-                    shell: shell.clone(),
-                    owner: owner.clone(),
-                    workspace: workspace.clone(),
-                    restore: restore.clone(),
-                    allow_remote_clipboard_write: *allow_remote_clipboard_write,
-                })?,
-            ),
+                client_features,
+            } => {
+                // A compact tuple is what every v6 server decodes. Features ride
+                // the owned struct, whose unknown fields an older daemon ignores,
+                // and only when the client actually has something to announce.
+                let legacy = owner.is_none()
+                    && workspace.is_none()
+                    && restore.is_none()
+                    && !*allow_remote_clipboard_write
+                    && client_features.is_empty();
+                if legacy {
+                    match shell {
+                        None => write_frame(w, kind::SPAWN, &to_json(&(cwd, size))?),
+                        Some(shell) => {
+                            write_frame(w, kind::SPAWN_SHELL, &to_json(&(cwd, size, shell))?)
+                        }
+                    }
+                } else {
+                    write_frame(
+                        w,
+                        kind::SPAWN_OWNED,
+                        &to_json(&OwnedSpawn {
+                            cwd: cwd.clone(),
+                            size: *size,
+                            shell: shell.clone(),
+                            owner: owner.clone(),
+                            workspace: workspace.clone(),
+                            restore: restore.clone(),
+                            allow_remote_clipboard_write: *allow_remote_clipboard_write,
+                            client_features: client_features.clone(),
+                        })?,
+                    )
+                }
+            }
             ClientMsg::Attach {
                 pane_id,
                 size,
                 allow_remote_clipboard_write,
-            } => write_frame(
-                w,
-                kind::ATTACH,
-                &to_json(&(pane_id, size, allow_remote_clipboard_write))?,
-            ),
-            ClientMsg::Observe { pane_id, size } => {
-                write_frame(w, kind::OBSERVE, &to_json(&(pane_id, size))?)
+                client_features,
+            } => {
+                if client_features.is_empty() {
+                    write_frame(
+                        w,
+                        kind::ATTACH,
+                        &to_json(&(pane_id, size, allow_remote_clipboard_write))?,
+                    )
+                } else {
+                    write_frame(
+                        w,
+                        kind::ATTACH,
+                        &to_json(&(pane_id, size, allow_remote_clipboard_write, client_features))?,
+                    )
+                }
+            }
+            ClientMsg::Observe {
+                pane_id,
+                size,
+                client_features,
+            } => {
+                if client_features.is_empty() {
+                    write_frame(w, kind::OBSERVE, &to_json(&(pane_id, size))?)
+                } else {
+                    write_frame(
+                        w,
+                        kind::OBSERVE,
+                        &to_json(&(pane_id, size, client_features))?,
+                    )
+                }
             }
             ClientMsg::Input(bytes) => write_frame(w, kind::INPUT, bytes),
             ClientMsg::SendInput { pane_id, bytes } => {
@@ -1341,8 +1414,21 @@ impl ClientMsg {
             ClientMsg::EnsureLoopbackForward(req) => {
                 write_frame(w, kind::ENSURE_LOOPBACK_FORWARD, &to_json(req)?)
             }
-            ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
-                write_frame(w, kind::SPAWN_NATIVE_SSH, &to_json(&(cwd, size, spec))?)
+            ClientMsg::SpawnNativeSsh {
+                cwd,
+                size,
+                spec,
+                client_features,
+            } => {
+                if client_features.is_empty() {
+                    write_frame(w, kind::SPAWN_NATIVE_SSH, &to_json(&(cwd, size, spec))?)
+                } else {
+                    write_frame(
+                        w,
+                        kind::SPAWN_NATIVE_SSH,
+                        &to_json(&(cwd, size, spec, client_features))?,
+                    )
+                }
             }
             ClientMsg::AuthResponse {
                 request_id,
@@ -1407,6 +1493,7 @@ impl ClientMsg {
                     workspace: None,
                     restore: None,
                     allow_remote_clipboard_write: false,
+                    client_features: Vec::new(),
                 }
             }
             kind::SPAWN_SHELL => {
@@ -1419,6 +1506,7 @@ impl ClientMsg {
                     workspace: None,
                     restore: None,
                     allow_remote_clipboard_write: false,
+                    client_features: Vec::new(),
                 }
             }
             kind::SPAWN_OWNED => {
@@ -1430,6 +1518,7 @@ impl ClientMsg {
                     workspace,
                     restore,
                     allow_remote_clipboard_write,
+                    client_features,
                 } = from_json(&payload)?;
                 ClientMsg::Spawn {
                     cwd,
@@ -1439,19 +1528,46 @@ impl ClientMsg {
                     workspace,
                     restore,
                     allow_remote_clipboard_write,
+                    client_features,
                 }
             }
             kind::ATTACH => {
-                let (pane_id, size, allow_remote_clipboard_write) = from_json(&payload)?;
-                ClientMsg::Attach {
-                    pane_id,
-                    size,
-                    allow_remote_clipboard_write,
+                if let Ok((pane_id, size, allow_remote_clipboard_write, client_features)) =
+                    from_json::<(u64, WinSize, bool, Vec<String>)>(&payload)
+                {
+                    ClientMsg::Attach {
+                        pane_id,
+                        size,
+                        allow_remote_clipboard_write,
+                        client_features,
+                    }
+                } else {
+                    let (pane_id, size, allow_remote_clipboard_write) = from_json(&payload)?;
+                    ClientMsg::Attach {
+                        pane_id,
+                        size,
+                        allow_remote_clipboard_write,
+                        client_features: Vec::new(),
+                    }
                 }
             }
             kind::OBSERVE => {
-                let (pane_id, size) = from_json(&payload)?;
-                ClientMsg::Observe { pane_id, size }
+                if let Ok((pane_id, size, client_features)) =
+                    from_json::<(u64, WinSize, Vec<String>)>(&payload)
+                {
+                    ClientMsg::Observe {
+                        pane_id,
+                        size,
+                        client_features,
+                    }
+                } else {
+                    let (pane_id, size) = from_json(&payload)?;
+                    ClientMsg::Observe {
+                        pane_id,
+                        size,
+                        client_features: Vec::new(),
+                    }
+                }
             }
             kind::INPUT => ClientMsg::Input(payload),
             kind::SEND_INPUT => {
@@ -1479,8 +1595,26 @@ impl ClientMsg {
             },
             kind::ENSURE_LOOPBACK_FORWARD => ClientMsg::EnsureLoopbackForward(from_json(&payload)?),
             kind::SPAWN_NATIVE_SSH => {
-                let (cwd, size, spec) = from_json(&payload)?;
-                ClientMsg::SpawnNativeSsh { cwd, size, spec }
+                if let Ok((cwd, size, spec, client_features)) =
+                    from_json::<(Option<PathBuf>, WinSize, Box<NativeSshSpec>, Vec<String>)>(
+                        &payload,
+                    )
+                {
+                    ClientMsg::SpawnNativeSsh {
+                        cwd,
+                        size,
+                        spec,
+                        client_features,
+                    }
+                } else {
+                    let (cwd, size, spec) = from_json(&payload)?;
+                    ClientMsg::SpawnNativeSsh {
+                        cwd,
+                        size,
+                        spec,
+                        client_features: Vec::new(),
+                    }
+                }
             }
             kind::AUTH_RESPONSE => {
                 let (request_id, response) = from_json(&payload)?;
@@ -1552,6 +1686,22 @@ impl ClientMsg {
 }
 
 impl DaemonMsg {
+    /// Drop or rewrite graphics frames for a peer that did not echo
+    /// [`FEATURE_KITTY_V2`].
+    pub(crate) fn downgrade_for_legacy_client(self) -> Option<Self> {
+        match self {
+            DaemonMsg::PlaceImage(_) => None,
+            DaemonMsg::Image(frame) => {
+                crate::core::kitty_graphics::downgrade_image_frame(frame).map(DaemonMsg::Image)
+            }
+            DaemonMsg::DeleteImage(frame) => {
+                crate::core::kitty_graphics::downgrade_delete_frame(frame)
+                    .map(DaemonMsg::DeleteImage)
+            }
+            other => Some(other),
+        }
+    }
+
     pub fn encode<W: Write>(&self, w: &mut W) -> io::Result<()> {
         match self {
             DaemonMsg::Spawned { pane_id } => write_frame(w, kind::SPAWNED, &to_json(pane_id)?),
@@ -1705,6 +1855,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             },
             ClientMsg::Resize(SIZE),
             ClientMsg::Input(vec![b'l', b's', b'\r']),
@@ -1769,6 +1920,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             },
             ClientMsg::Spawn {
                 cwd: None,
@@ -1778,6 +1930,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             },
             ClientMsg::Spawn {
                 cwd: Some(PathBuf::from("/tmp/x")),
@@ -1791,6 +1944,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             },
             ClientMsg::Spawn {
                 cwd: Some(PathBuf::from("/tmp/x")),
@@ -1800,6 +1954,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             },
             ClientMsg::Spawn {
                 cwd: Some(PathBuf::from("/tmp/x")),
@@ -1809,15 +1964,18 @@ mod tests {
                 workspace: Some("ws-main".into()),
                 restore: None,
                 allow_remote_clipboard_write: true,
+                client_features: Vec::new(),
             },
             ClientMsg::Observe {
                 pane_id: 42,
                 size: SIZE,
+                client_features: Vec::new(),
             },
             ClientMsg::Attach {
                 pane_id: 42,
                 size: SIZE,
                 allow_remote_clipboard_write: true,
+                client_features: Vec::new(),
             },
             ClientMsg::Input(vec![0x1b, b'[', b'A', 0, 255]),
             ClientMsg::SendInput {
@@ -1996,6 +2154,8 @@ mod tests {
                     id: 7,
                     number: 9,
                     placement: 2,
+                    cell_x: 0,
+                    cell_y: 0,
                 }
                 .encode(),
             ),
@@ -2198,6 +2358,7 @@ mod tests {
             workspace: None,
             restore: None,
             allow_remote_clipboard_write: false,
+            client_features: Vec::new(),
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2219,6 +2380,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             }
         );
     }
@@ -2238,6 +2400,7 @@ mod tests {
             workspace: None,
             restore: None,
             allow_remote_clipboard_write: false,
+            client_features: Vec::new(),
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2254,6 +2417,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             }
         );
     }
@@ -2272,6 +2436,7 @@ mod tests {
             workspace: Some("ws-7".into()),
             restore: None,
             allow_remote_clipboard_write: true,
+            client_features: Vec::new(),
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2303,6 +2468,7 @@ mod tests {
                 workspace: None,
                 restore: None,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             }
         );
     }
@@ -2317,6 +2483,7 @@ mod tests {
             workspace: Some("ws-main".into()),
             restore: None,
             allow_remote_clipboard_write: true,
+            client_features: Vec::new(),
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2334,6 +2501,7 @@ mod tests {
         let msg = ClientMsg::Observe {
             pane_id: 42,
             size: SIZE,
+            client_features: Vec::new(),
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2744,6 +2912,7 @@ mod tests {
                 cwd: Some(PathBuf::from("/work")),
                 size: SIZE,
                 spec: Box::new(sample_native_spec()),
+                client_features: Vec::new(),
             },
             ClientMsg::AuthResponse {
                 request_id: 7,
@@ -2890,6 +3059,7 @@ mod tests {
             cwd: None,
             size: SIZE,
             spec: Box::new(sample_native_spec()),
+            client_features: Vec::new(),
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -2959,5 +3129,84 @@ mod tests {
         let legacy: LegacyManagedForward = serde_json::from_str(&off).unwrap();
         assert_eq!(legacy.id, 1);
         assert_eq!(legacy.status, ForwardStatus::Error("disabled".into()));
+    }
+
+    fn legacy_attach_tuple(bytes: &[u8]) -> io::Result<(u64, WinSize, bool)> {
+        let (kind, payload) = read_frame(&mut std::io::Cursor::new(bytes))?;
+        if kind != kind::ATTACH {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not attach"));
+        }
+        from_json(&payload)
+    }
+
+    fn opening_messages(features: Vec<String>) -> [ClientMsg; 4] {
+        let size = SIZE;
+        [
+            ClientMsg::Spawn {
+                cwd: None,
+                size,
+                shell: None,
+                owner: None,
+                workspace: None,
+                restore: None,
+                allow_remote_clipboard_write: false,
+                client_features: features.clone(),
+            },
+            ClientMsg::Attach {
+                pane_id: 7,
+                size,
+                allow_remote_clipboard_write: false,
+                client_features: features.clone(),
+            },
+            ClientMsg::Observe {
+                pane_id: 7,
+                size,
+                client_features: features.clone(),
+            },
+            ClientMsg::SpawnNativeSsh {
+                cwd: None,
+                size,
+                spec: Box::new(sample_native_spec()),
+                client_features: features,
+            },
+        ]
+    }
+
+    #[test]
+    fn kitty_v2_is_optional_on_both_sides_of_a_v6_connection() {
+        assert_eq!(PROTOCOL_VERSION, 6);
+        assert!(DaemonVersion::current().has_feature(FEATURE_KITTY_V2));
+
+        for msg in opening_messages(Vec::new()) {
+            let mut buf = Vec::new();
+            msg.encode(&mut buf).unwrap();
+            let decoded = ClientMsg::read(&mut std::io::Cursor::new(&buf)).unwrap();
+            assert!(!decoded.has_feature(FEATURE_KITTY_V2));
+            assert_eq!(decoded, msg);
+        }
+        let mut legacy = Vec::new();
+        opening_messages(Vec::new())[1].encode(&mut legacy).unwrap();
+        assert!(
+            legacy_attach_tuple(&legacy).is_ok(),
+            "an empty feature list is the legacy attach tuple"
+        );
+
+        let announced = opening_messages(vec![FEATURE_KITTY_V2.to_string()]);
+        for msg in &announced {
+            let mut buf = Vec::new();
+            msg.encode(&mut buf).unwrap();
+            let decoded = ClientMsg::read(&mut std::io::Cursor::new(&buf)).unwrap();
+            assert!(decoded.has_feature(FEATURE_KITTY_V2));
+            assert_eq!(&decoded, msg);
+        }
+        let mut long_attach = Vec::new();
+        announced[1].encode(&mut long_attach).unwrap();
+        assert!(legacy_attach_tuple(&long_attach).is_err());
+
+        assert!(
+            DaemonMsg::PlaceImage(vec![0; 21])
+                .downgrade_for_legacy_client()
+                .is_none()
+        );
     }
 }

@@ -2724,8 +2724,9 @@ impl Element for TerminalElement {
             };
             let round_w = (geom.cell_width.as_f32() * scale).round().max(1.);
             let round_h = (geom.line_height.as_f32() * scale).round().max(1.);
+            let mut visible = Vec::new();
             for img in &placed_images {
-                let Some(layout) = direct_image_layout(
+                if let Some(layout) = direct_image_layout(
                     img,
                     snap.history_size,
                     snap.display_offset,
@@ -2733,10 +2734,13 @@ impl Element for TerminalElement {
                     scale,
                     (round_w, round_h),
                     bounds,
-                ) else {
-                    continue;
-                };
-                if !image_store.claim_for_paint(img) {
+                ) {
+                    visible.push((img, layout));
+                }
+            }
+            let claimed = image_store.claim_for_paint_batch(visible.iter().map(|(img, _)| *img));
+            for ((img, layout), current) in visible.into_iter().zip(claimed) {
+                if !current {
                     continue;
                 }
                 let paint_img = |window: &mut Window| {
@@ -2957,11 +2961,16 @@ fn direct_image_layout(
             let c = (r * line_h) * (sw as f32 / sh as f32) / cell_w;
             (c.max(1. / round_w), r)
         }
-        (false, false) => (
-            (sw as f32 / round_w).round().max(1.),
-            (sh as f32 / round_h).round().max(1.),
-        ),
+        (false, false) => (sw as f32 / round_w, sh as f32 / round_h),
     };
+    // A hostile `c=` / `r=` must not produce an infinite destination. 4096
+    // cells is past any real viewport and still a finite logical size.
+    const MAX_CELL_SPAN: f32 = 4096.;
+    if !span_cols.is_finite() || !span_rows.is_finite() {
+        return None;
+    }
+    let span_cols = span_cols.clamp(0., MAX_CELL_SPAN);
+    let span_rows = span_rows.clamp(0., MAX_CELL_SPAN);
 
     let screen_row = img.anchor_row - history_size as i64 + display_offset as i64;
     let offset_x = (img.cell_x as f32 / scale).min(cell_w);
@@ -2970,6 +2979,12 @@ fn direct_image_layout(
     let dst_top = geom.origin.y.as_f32() + line_h * screen_row as f32 + offset_y;
     let dst_w = cell_w * span_cols;
     let dst_h = line_h * span_rows;
+    if ![dst_left, dst_top, dst_w, dst_h]
+        .into_iter()
+        .all(|value| value.is_finite())
+    {
+        return None;
+    }
     let dst_bounds = Bounds {
         origin: point(px(dst_left), px(dst_top)),
         size: size(px(dst_w), px(dst_h)),
@@ -2989,15 +3004,19 @@ fn direct_image_layout(
 
     let scale_x = dst_w / sw as f32;
     let scale_y = dst_h / sh as f32;
+    let origin_x = dst_left - img.src_x as f32 * scale_x;
+    let origin_y = dst_top - img.src_y as f32 * scale_y;
+    let full_w = img.width_px as f32 * scale_x;
+    let full_h = img.height_px as f32 * scale_y;
+    if ![origin_x, origin_y, full_w, full_h]
+        .into_iter()
+        .all(|value| value.is_finite())
+    {
+        return None;
+    }
     let image_bounds = Bounds {
-        origin: point(
-            px(dst_left - img.src_x as f32 * scale_x),
-            px(dst_top - img.src_y as f32 * scale_y),
-        ),
-        size: size(
-            px(img.width_px as f32 * scale_x),
-            px(img.height_px as f32 * scale_y),
-        ),
+        origin: point(px(origin_x), px(origin_y)),
+        size: size(px(full_w), px(full_h)),
     };
     Some(DirectImageLayout {
         image_bounds,
@@ -5845,5 +5864,26 @@ mod tests {
             direct_image_layout(&offscreen, 0, 0, &geom, 2., (16., 32.), viewport),
             None
         );
+
+        // Natural size is one device pixel per image pixel: 10×20 at a 16×32
+        // device cell and scale 2 is 5×10 logical. A hostile span stays finite.
+        let mut natural = base_img(0, 0, 0, 0, 0, 0);
+        natural.width_px = 10;
+        natural.height_px = 20;
+        natural.anchor_row = 0;
+        natural.anchor_col = 0;
+        let layout = direct_image_layout(&natural, 0, 0, &geom, 2., (16., 32.), viewport).unwrap();
+        assert!((layout.image_bounds.size.width.as_f32() - 5.).abs() < 1e-3);
+        assert!((layout.image_bounds.size.height.as_f32() - 10.).abs() < 1e-3);
+        natural.cols = u32::MAX;
+        natural.rows = u32::MAX;
+        let huge = direct_image_layout(&natural, 0, 0, &geom, 2., (16., 32.), viewport).unwrap();
+        let width = huge.image_bounds.size.width.as_f32();
+        let height = huge.image_bounds.size.height.as_f32();
+        assert!(width.is_finite() && height.is_finite());
+        assert!(width <= 4096. * 8. + 1.);
+        assert!(height <= 4096. * 16. + 1.);
+        assert!(huge.image_bounds.origin.x.as_f32().is_finite());
+        assert!(huge.image_bounds.origin.y.as_f32().is_finite());
     }
 }

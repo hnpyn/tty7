@@ -8220,7 +8220,7 @@ mod tests {
         // The daemon's own writer puts the replay on the wire, as for a phone.
         let (mut client, server) = UnixStream::pair().unwrap();
         let writer =
-            crate::daemon::server::spawn_writer(observer_rx, server, observer_gate.clone());
+            crate::daemon::server::spawn_writer(observer_rx, server, observer_gate.clone(), true);
         let mut replayed = 0;
         while replayed < RING_CAP {
             if let DaemonMsg::Snapshot(b) = DaemonMsg::read(&mut client).unwrap() {

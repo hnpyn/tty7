@@ -112,6 +112,7 @@ fn a_routed_pane_spawns_takes_input_and_survives_a_reconnect() {
         workspace: None,
         restore: None,
         allow_remote_clipboard_write: false,
+        client_features: Vec::new(),
     }
     .encode(&mut sock)
     .unwrap();
@@ -135,6 +136,7 @@ fn a_routed_pane_spawns_takes_input_and_survives_a_reconnect() {
         pane_id,
         size: win(),
         allow_remote_clipboard_write: false,
+        client_features: Vec::new(),
     }
     .encode(&mut back)
     .unwrap();
@@ -206,6 +208,7 @@ fn a_routed_kill_reaches_the_pane_it_names() {
         workspace: None,
         restore: None,
         allow_remote_clipboard_write: false,
+        client_features: Vec::new(),
     }
     .encode(&mut sock)
     .unwrap();

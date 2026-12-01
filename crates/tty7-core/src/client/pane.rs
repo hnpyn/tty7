@@ -218,6 +218,7 @@ impl PaneSession {
             // scripts panes through this library has a screen to put back.
             restore: None,
             allow_remote_clipboard_write: false,
+            client_features: Vec::new(),
         }
         .encode(&mut stream)?;
         let mut session = PaneSession::over(stream, 0)?;
@@ -254,6 +255,7 @@ impl PaneSession {
             pane_id,
             size,
             allow_remote_clipboard_write: false,
+            client_features: Vec::new(),
         }
         .encode(&mut stream)?;
         PaneSession::checked(stream, "Attach", pane_id, reply_wait)
@@ -265,7 +267,12 @@ impl PaneSession {
         size: WinSize,
         reply_wait: Duration,
     ) -> io::Result<PaneSession> {
-        ClientMsg::Observe { pane_id, size }.encode(&mut stream)?;
+        ClientMsg::Observe {
+            pane_id,
+            size,
+            client_features: Vec::new(),
+        }
+        .encode(&mut stream)?;
         PaneSession::checked(stream, "Observe", pane_id, reply_wait)
     }
 

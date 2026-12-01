@@ -183,6 +183,7 @@ impl Instance {
                 banner: Some("the shell below is new".to_string()),
             }),
             allow_remote_clipboard_write: false,
+            client_features: Vec::new(),
         }
         .encode(&mut stream)
         .expect("send Spawn");

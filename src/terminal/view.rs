@@ -9432,6 +9432,7 @@ mod tests {
             label: None,
             resize_echo: false,
             size_lease: false,
+            kitty_v2: false,
         }
     }
 
@@ -11158,6 +11159,7 @@ mod tests {
             label: None,
             resize_echo: false,
             size_lease: false,
+            kitty_v2: false,
         };
 
         let remote = ws.target.host_id();
@@ -11176,6 +11178,7 @@ mod tests {
             label: None,
             resize_echo: false,
             size_lease: false,
+            kitty_v2: false,
         };
         assert_eq!(sibling.target.host_id(), remote);
     }
@@ -15889,6 +15892,7 @@ mod gpui_tests {
             label: None,
             resize_echo: false,
             size_lease: false,
+            kitty_v2: false,
         }));
         id
     }
@@ -16143,6 +16147,7 @@ mod gpui_tests {
                     label: Some("hummingbot".into()),
                     resize_echo: false,
                     size_lease: false,
+                    kitty_v2: false,
                 }));
                 assert_eq!(view.title, "hummingbot", "an untitled tab shows the name");
                 view.handle_event(AlacEvent::Exit, cx);

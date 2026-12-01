@@ -869,6 +869,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
     }
 
     let first = ClientMsg::from_frame(first_kind, first_payload)?;
+    let kitty_v2 = first.has_feature(crate::daemon::protocol::FEATURE_KITTY_V2);
     match first {
         ClientMsg::Spawn {
             cwd,
@@ -878,6 +879,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             workspace,
             restore,
             allow_remote_clipboard_write,
+            client_features: _,
         } => {
             let id = registry.alloc_id();
             if let Some(dead) = restore.as_ref().map(|r| r.pane_id) {
@@ -940,10 +942,16 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 write_stream,
                 registry,
                 allow_remote_clipboard_write,
+                kitty_v2,
             )
         }
 
-        ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
+        ClientMsg::SpawnNativeSsh {
+            cwd,
+            size,
+            spec,
+            client_features: _,
+        } => {
             let allow_remote_clipboard_write = spec.remote_clipboard_write;
             // A far-host path that only travels as a `PathBuf`: taken as the
             // text it was sent as, never resolved against this machine. One
@@ -987,6 +995,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 write_stream,
                 registry,
                 allow_remote_clipboard_write,
+                kitty_v2,
             )
         }
 
@@ -994,6 +1003,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             pane_id,
             size: _,
             allow_remote_clipboard_write,
+            client_features: _,
         } => match registry.get(pane_id) {
             Some(pane) => stream_pane_with_attach(
                 pane,
@@ -1002,6 +1012,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 write_stream,
                 registry,
                 allow_remote_clipboard_write,
+                kitty_v2,
             ),
             None => {
                 let mut w = write_stream;
@@ -1015,8 +1026,12 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         // the controller. The replay tells the observer the pane's real size;
         // the field stays on the wire so a future observer-side viewport does
         // not need another message kind.
-        ClientMsg::Observe { pane_id, size: _ } => match registry.get(pane_id) {
-            Some(pane) => stream_observer(pane, read_stream, write_stream),
+        ClientMsg::Observe {
+            pane_id,
+            size: _,
+            client_features: _,
+        } => match registry.get(pane_id) {
+            Some(pane) => stream_observer(pane, read_stream, write_stream, kitty_v2),
             None => {
                 let mut w = write_stream;
                 DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
@@ -1314,10 +1329,20 @@ fn stream_pane_with_attach(
     write_stream: Stream,
     registry: Arc<Registry>,
     allow_remote_clipboard_write: bool,
+    kitty_v2: bool,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let epoch = pane.attach_with_permissions(tx, allow_remote_clipboard_write);
-    run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
+    run_stream(
+        pane,
+        id,
+        epoch,
+        rx,
+        read_stream,
+        write_stream,
+        registry,
+        kitty_v2,
+    )
 }
 
 fn stream_pane(
@@ -1327,16 +1352,27 @@ fn stream_pane(
     write_stream: Stream,
     registry: Arc<Registry>,
     allow_remote_clipboard_write: bool,
+    kitty_v2: bool,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let epoch = pane.attach_with_permissions(tx, allow_remote_clipboard_write);
-    run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
+    run_stream(
+        pane,
+        id,
+        epoch,
+        rx,
+        read_stream,
+        write_stream,
+        registry,
+        kitty_v2,
+    )
 }
 
 fn stream_observer(
     pane: Arc<DaemonPane>,
     mut read_stream: Stream,
     write_stream: Stream,
+    kitty_v2: bool,
 ) -> anyhow::Result<()> {
     // The pane holds the channel's only sender, and refusals go through it,
     // so an observer the pane drops at its budget loses its stream: the writer
@@ -1345,7 +1381,7 @@ fn stream_observer(
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let gate = Arc::new(crate::daemon::pane::OutputGate::new());
     let observer_id = pane.observe(tx, gate.clone());
-    let writer = spawn_writer(rx, write_stream, gate);
+    let writer = spawn_writer(rx, write_stream, gate, kitty_v2);
 
     observe_loop(
         &mut read_stream,
@@ -1388,13 +1424,14 @@ fn run_stream(
     mut read_stream: Stream,
     write_stream: Stream,
     registry: Arc<Registry>,
+    kitty_v2: bool,
 ) -> anyhow::Result<()> {
     use std::io::Read as _;
 
     // Blocking reads: when this controller is displaced its writer's channel
     // closes, and the writer shuts our read side down on its way out (see
     // spawn_writer), so the read below returns instead of hanging.
-    let writer = spawn_writer(rx, write_stream, pane.gate());
+    let writer = spawn_writer(rx, write_stream, pane.gate(), kitty_v2);
 
     let mut killed = false;
     let mut pending: Vec<u8> = Vec::new();
@@ -1474,6 +1511,7 @@ pub(crate) fn spawn_writer(
     rx: Receiver<DaemonMsg>,
     mut write_stream: Stream,
     gate: Arc<crate::daemon::pane::OutputGate>,
+    kitty_v2: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("tty7-daemon-writer".to_string())
@@ -1504,7 +1542,16 @@ pub(crate) fn spawn_writer(
                     msg
                 };
                 let drained = crate::daemon::pane::gated_len(&msg);
-                let write_ok = msg.encode(&mut write_stream).is_ok();
+                // See `FEATURE_KITTY_V2`.
+                let msg = if kitty_v2 {
+                    Some(msg)
+                } else {
+                    msg.downgrade_for_legacy_client()
+                };
+                let write_ok = match msg {
+                    Some(msg) => msg.encode(&mut write_stream).is_ok(),
+                    None => true,
+                };
                 if drained > 0 {
                     gate.sub(drained);
                 }
@@ -1679,6 +1726,7 @@ mod tests {
                 pane_id: 999,
                 size: SIZE,
                 allow_remote_clipboard_write: false,
+                client_features: Vec::new(),
             }
             .encode(&mut client)
             .unwrap();
@@ -1695,6 +1743,7 @@ mod tests {
             ClientMsg::Observe {
                 pane_id: 999,
                 size: SIZE,
+                client_features: Vec::new(),
             }
             .encode(&mut client)
             .unwrap();
@@ -1727,7 +1776,12 @@ mod tests {
         fn spawn_writer_frames_messages_then_exits_on_channel_close() {
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+                true,
+            );
 
             tx.send(DaemonMsg::Output(b"hi".to_vec())).unwrap();
             tx.send(DaemonMsg::Exited { code: Some(0) }).unwrap();
@@ -1745,6 +1799,52 @@ mod tests {
         }
 
         #[test]
+        fn spawn_writer_downgrades_graphics_for_a_legacy_client() {
+            use crate::core::kitty_graphics::ImageDelete;
+
+            let (tx, rx) = mpsc::channel::<DaemonMsg>();
+            tx.send(DaemonMsg::PlaceImage(vec![0; 21])).unwrap();
+            tx.send(DaemonMsg::DeleteImage(
+                ImageDelete {
+                    target: b'i',
+                    id: 7,
+                    number: 9,
+                    placement: 3,
+                    cell_x: 0,
+                    cell_y: 0,
+                }
+                .encode(),
+            ))
+            .unwrap();
+            tx.send(DaemonMsg::Output(b"ok".to_vec())).unwrap();
+            drop(tx);
+
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let writer = spawn_writer(
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+                false,
+            );
+
+            match DaemonMsg::read(&mut client).unwrap() {
+                DaemonMsg::DeleteImage(frame) => {
+                    assert_eq!(frame.len(), 9);
+                    assert_eq!(frame[0], b'i');
+                    let decoded = ImageDelete::decode(&frame).unwrap();
+                    assert_eq!((decoded.id, decoded.placement, decoded.number), (7, 3, 0));
+                }
+                other => panic!("PlaceImage must be dropped, got {other:?}"),
+            }
+            assert_eq!(
+                DaemonMsg::read(&mut client).unwrap(),
+                DaemonMsg::Output(b"ok".to_vec())
+            );
+            assert!(DaemonMsg::read(&mut client).is_err());
+            writer.join().unwrap();
+        }
+
+        #[test]
         fn spawn_writer_coalesces_queued_outputs_into_one_frame() {
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
             tx.send(DaemonMsg::Output(b"one".to_vec())).unwrap();
@@ -1753,7 +1853,12 @@ mod tests {
             drop(tx);
 
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+                true,
+            );
 
             assert_eq!(
                 DaemonMsg::read(&mut client).unwrap(),
@@ -1777,7 +1882,12 @@ mod tests {
             drop(tx);
 
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+                true,
+            );
 
             let mut frames: Vec<Vec<u8>> = Vec::new();
             loop {
@@ -1813,7 +1923,12 @@ mod tests {
             drop(tx);
 
             let (mut client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+                true,
+            );
 
             assert_eq!(
                 DaemonMsg::read(&mut client).unwrap(),
@@ -1837,7 +1952,12 @@ mod tests {
         fn spawn_writer_exits_on_write_failure_while_sender_is_alive() {
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
             let (client, server) = UnixStream::pair().unwrap();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+                true,
+            );
 
             drop(client);
 
@@ -1859,7 +1979,12 @@ mod tests {
             let (client, server) = UnixStream::pair().unwrap();
             let mut reader = server.try_clone().expect("clone the read half");
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
-            let writer = spawn_writer(rx, server, Arc::new(crate::daemon::pane::OutputGate::new()));
+            let writer = spawn_writer(
+                rx,
+                server,
+                Arc::new(crate::daemon::pane::OutputGate::new()),
+                true,
+            );
 
             // Exactly where run_stream sits between frames.
             let parked = thread::spawn(move || {

@@ -1254,6 +1254,11 @@ pub(crate) fn pane_workspace_for(
         host.host_id(),
         crate::daemon::protocol::FEATURE_SIZE_LEASE,
     );
+    let kitty_v2 = remote_connect::HostLinks::peer_supports(
+        cx,
+        host.host_id(),
+        crate::daemon::protocol::FEATURE_KITTY_V2,
+    );
     // The workspace's own name where it has one, the machine's otherwise —
     // what the pane's tab falls back to when nothing has titled it, and what
     // a dead link's "— disconnected" suffix hangs off.
@@ -1270,6 +1275,7 @@ pub(crate) fn pane_workspace_for(
         label,
         resize_echo,
         size_lease,
+        kitty_v2,
     };
     if let Ok(header) = pane.route_header() {
         remote_connect::note_origin(&header.target, &pane.target);
