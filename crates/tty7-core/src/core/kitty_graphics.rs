@@ -1104,6 +1104,8 @@ fn shm_name_is_wellformed(name: &[u8]) -> bool {
 
 /// Byte length of an [`ImageDelete::encode`] frame: selector byte plus three `u32` fields.
 const DELETE_FRAME_LEN: usize = 1 + 3 * 4;
+/// Byte length of the legacy v6 `ImageDelete` frame without the trailing `number` field.
+const LEGACY_DELETE_FRAME_LEN: usize = 1 + 2 * 4;
 
 /// Byte length of an [`ImagePlacement::encode`] frame: five `u32` fields plus the `U=1` flag byte.
 const PLACEMENT_FRAME_LEN: usize = 5 * 4 + 1;
@@ -1146,16 +1148,20 @@ impl ImageDelete {
         out
     }
 
+    /// Decodes either a 13-byte frame (`[target, id, placement, number]`) or a
+    /// legacy 9-byte v6 frame (`[target, id, placement]`, `number = 0`).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != DELETE_FRAME_LEN {
-            return None;
-        }
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let number = match bytes.len() {
+            LEGACY_DELETE_FRAME_LEN => 0,
+            DELETE_FRAME_LEN => u32_at(9),
+            _ => return None,
+        };
         Some(Self {
             target: bytes[0],
             id: u32_at(1),
             placement: u32_at(5),
-            number: u32_at(9),
+            number,
         })
     }
 }
@@ -2181,6 +2187,18 @@ mod tests {
         assert_eq!(&encoded[5..9], &3u32.to_le_bytes());
         assert_eq!(&encoded[9..13], &9u32.to_le_bytes());
         assert_eq!(ImageDelete::decode(&encoded), Some(scoped));
+        // Legacy 9-byte v6 frames omit the trailing `number` field and decode with `number = 0`.
+        assert_eq!(
+            ImageDelete::decode(&encoded[..LEGACY_DELETE_FRAME_LEN]),
+            Some(ImageDelete {
+                number: 0,
+                ..scoped
+            })
+        );
+        assert_eq!(
+            ImageDelete::decode(&encoded[..LEGACY_DELETE_FRAME_LEN - 1]),
+            None
+        );
         assert_eq!(ImageDelete::decode(&encoded[..DELETE_FRAME_LEN - 1]), None);
         assert_eq!(
             ImageDelete::decode(&[encoded.as_slice(), &[0]].concat()),

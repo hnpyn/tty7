@@ -8,7 +8,11 @@ pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// A frame is a little-endian `u32` length, a one-byte kind, then the payload.
 const HEADER: usize = 5;
 
-pub const PROTOCOL_VERSION: u32 = 7;
+/// Kept at 6 so this build stays wire-compatible with upstream v6 remote
+/// `tty7-server` binaries (which are fetched from GitHub releases by dialect).
+/// `Image` flag bits are additive, `ImageDelete::decode` accepts both 9-byte
+/// legacy and 13-byte frames, and `PlaceImage` is only emitted by newer peers.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub const FEATURE_PANE_OWNER: &str = "pane-owner";
 
@@ -2914,7 +2918,7 @@ mod tests {
     #[test]
     fn the_local_daemon_does_not_claim_the_control_dialect() {
         let v = DaemonVersion::current();
-        assert_eq!(v.protocol, 7);
+        assert_eq!(v.protocol, 6);
         assert!(
             !v.has_feature(crate::daemon::control::feature::CONTROL),
             "the session daemon must not advertise a dialect it cannot serve"
