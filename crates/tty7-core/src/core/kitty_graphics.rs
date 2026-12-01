@@ -545,6 +545,11 @@ pub struct Control {
     pub size: u32,
     /// `U=1` — create a virtual placement rendered via `U+10EEEE` Unicode placeholders.
     pub unicode_placeholder: bool,
+    /// Whether this command carried an explicit `a=` key. A continuation chunk
+    /// of a chunked transmission omits `a=` (the action then defaults to
+    /// `Transmit`); any other command that arrives mid-transmission is a new
+    /// command, not more payload.
+    pub action_explicit: bool,
 }
 
 impl Default for Control {
@@ -574,6 +579,7 @@ impl Default for Control {
             offset: 0,
             size: 0,
             unicode_placeholder: false,
+            action_explicit: false,
         }
     }
 }
@@ -601,6 +607,7 @@ impl Control {
             let num = || parse_u32(val);
             match key {
                 b"a" => {
+                    c.action_explicit = true;
                     c.action = match val {
                         b"q" => Action::Query,
                         b"t" => Action::Transmit,
@@ -1046,6 +1053,10 @@ fn shm_name_is_wellformed(name: &[u8]) -> bool {
 
 /// Byte length of an [`ImageDelete::encode`] frame: selector byte plus three `u32` fields.
 const DELETE_FRAME_LEN: usize = 1 + 3 * 4;
+/// Byte length of a legacy `ImageDelete` frame without the trailing `number` field.
+const LEGACY_DELETE_FRAME_LEN: usize = 1 + 2 * 4;
+/// `d=p` / `d=P` cell coordinates (`x=`, `y=`) appended after the 13-byte frame.
+const DELETE_FRAME_WITH_CELLS_LEN: usize = DELETE_FRAME_LEN + 2 * 4;
 
 /// Legacy byte length of an [`ImagePlacement::encode`] frame without crop/offset fields.
 const LEGACY_PLACEMENT_FRAME_LEN: usize = 5 * 4 + 1;
@@ -1061,12 +1072,16 @@ const PLACEMENT_FRAME_LEN: usize = LEGACY_PLACEMENT_FRAME_LEN + 6 * 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDelete {
     /// The `d=` selector byte (e.g. `A`/`a` = all, `i`/`I` = by id, `n`/`N` = by
-    /// number, `p`/`P` = by placement). Uppercase variants also free the stored
+    /// number, `p`/`P` = by cell). Uppercase variants also free the stored
     /// image data when no placements remain.
     pub target: u8,
     pub id: u32,
     pub number: u32,
     pub placement: u32,
+    /// `x=` for `d=p` / `d=P`: 1-based screen column. `0` means the cursor column.
+    pub cell_x: u32,
+    /// `y=` for `d=p` / `d=P`: 1-based screen row. `0` means the cursor row.
+    pub cell_y: u32,
 }
 
 impl ImageDelete {
@@ -1078,29 +1093,52 @@ impl ImageDelete {
             id: c.id,
             number: c.number,
             placement: c.placement,
+            // For `a=d`, `x=` / `y=` are cell coordinates, not a source crop.
+            // They share `Control`'s `src_x` / `src_y` slots.
+            cell_x: c.src_x,
+            cell_y: c.src_y,
         }
     }
 
-    /// A fixed 13-byte frame: `[target(0), id(1..5), placement(5..9), number(9..13)]` (LE).
+    /// A 13-byte frame `[target, id, placement, number]`, or 21 bytes when
+    /// `cell_x` / `cell_y` are set (`d=p` / `d=P`). Zero cells stay on the
+    /// 13-byte form so peers that only know that length still decode.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(DELETE_FRAME_LEN);
+        let with_cells = self.cell_x != 0 || self.cell_y != 0;
+        let mut out = Vec::with_capacity(if with_cells {
+            DELETE_FRAME_WITH_CELLS_LEN
+        } else {
+            DELETE_FRAME_LEN
+        });
         out.push(self.target);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.placement.to_le_bytes());
         out.extend_from_slice(&self.number.to_le_bytes());
+        if with_cells {
+            out.extend_from_slice(&self.cell_x.to_le_bytes());
+            out.extend_from_slice(&self.cell_y.to_le_bytes());
+        }
         out
     }
 
+    /// Decodes a 21-byte frame (`[target, id, placement, number, cell_x, cell_y]`),
+    /// a 13-byte frame (`cell_x`/`cell_y` = 0), or a legacy 9-byte frame
+    /// (`number` = 0 as well).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != DELETE_FRAME_LEN {
-            return None;
-        }
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let (number, cell_x, cell_y) = match bytes.len() {
+            LEGACY_DELETE_FRAME_LEN => (0, 0, 0),
+            DELETE_FRAME_LEN => (u32_at(9), 0, 0),
+            DELETE_FRAME_WITH_CELLS_LEN => (u32_at(9), u32_at(13), u32_at(17)),
+            _ => return None,
+        };
         Some(Self {
             target: bytes[0],
             id: u32_at(1),
             placement: u32_at(5),
-            number: u32_at(9),
+            number,
+            cell_x,
+            cell_y,
         })
     }
 }
@@ -1242,6 +1280,27 @@ pub const PLACEHOLDER_DIACRITICS: [char; 297] = [
     '\u{1D242}', '\u{1D243}', '\u{1D244}',
 ];
 
+/// Combining marks and zero-width format characters that are not Kitty
+/// placeholder diacritics. Kept in the output, but they do not end a
+/// placeholder sequence.
+fn is_non_kitty_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 /// Map a Kitty placeholder diacritic back to its 0-based index (`0..297`).
 pub fn placeholder_diacritic_index(c: char) -> Option<u16> {
     PLACEHOLDER_DIACRITICS
@@ -1265,6 +1324,14 @@ pub fn strip_unicode_placeholders(text: &str) -> String {
             continue;
         }
         if after_placeholder && placeholder_diacritic_index(c).is_some() {
+            continue;
+        }
+        // A non-Kitty zero-width combiner mixed into the placeholder sequence
+        // (for example U+0301, which is not in the diacritic table) must not
+        // close the sequence: the Kitty diacritics that follow still belong to
+        // the placeholder and are stripped, while the combiner itself stays.
+        if after_placeholder && is_non_kitty_zero_width(c) {
+            out.push(c);
             continue;
         }
         after_placeholder = false;
@@ -1382,11 +1449,14 @@ impl GraphicsParser {
         let data = payload_data(command);
 
         // A continuation chunk of a chunked transmission carries only `m=…` — no
-        // `a=` — so its action defaults to `Transmit`. Route anything while a
-        // transmission is pending straight to the chunk accumulator, which keeps
-        // the *first* chunk's real control keys.
+        // `a=` — so its action defaults to `Transmit`. Anything else (`a=q`,
+        // `a=d`, a fresh `a=t`/`a=T`) abandons the incomplete transmission and
+        // is handled as its own command.
         if self.pending.is_some() {
-            return self.accept_chunk(control, data);
+            if !control.action_explicit {
+                return self.accept_chunk(control, data);
+            }
+            self.pending = None;
         }
 
         match control.action {
@@ -1416,14 +1486,16 @@ impl GraphicsParser {
             });
         }
         let pending = self.pending.as_mut()?;
-        pending.base64.extend_from_slice(data);
-        if pending.base64.len() > MAX_TRANSMISSION_BASE64 {
+        // Reject before `extend_from_slice` so one oversized chunk cannot grow
+        // the accumulator past the cap.
+        if pending.base64.len().saturating_add(data.len()) > MAX_TRANSMISSION_BASE64 {
             log::debug!(
                 "kitty graphics: abandoning a transmission past {MAX_TRANSMISSION_BASE64} base64 bytes"
             );
-            self.pending = None; // abandon an oversized transmission
+            self.pending = None;
             return None;
         }
+        pending.base64.extend_from_slice(data);
         if control.more {
             return None; // more chunks to come
         }
@@ -2456,6 +2528,17 @@ mod tests {
             c0 = PLACEHOLDER_DIACRITICS[1],
         );
         assert_eq!(strip_unicode_placeholders(&emoji), "A⚠️👨‍👩‍👧‍👦e\u{0301}B");
+
+        // A non-Kitty combiner inside the sequence stays, and the Kitty
+        // diacritic after it is still stripped.
+        let mixed = format!(
+            "{p}\u{0301}{d}Z",
+            p = PLACEHOLDER_CHAR,
+            d = PLACEHOLDER_DIACRITICS[0]
+        );
+        assert_eq!(strip_unicode_placeholders(&mixed), "\u{0301}Z");
+        let plain = "e\u{0301}\u{200D}x";
+        assert_eq!(strip_unicode_placeholders(plain), plain);
     }
 
     #[test]
@@ -2497,5 +2580,60 @@ mod tests {
             }
             other => panic!("expected virtual display image, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_new_command_discards_an_incomplete_transmission() {
+        let mut p = GraphicsParser::new();
+        assert_eq!(p.feed(b"Ga=t,i=1,m=1;AAAA"), None);
+
+        match p.feed(b"Ga=q,i=1").unwrap() {
+            Event::Query { .. } => {}
+            other => panic!("expected the query, got {other:?}"),
+        }
+
+        assert_eq!(p.feed(b"Ga=t,i=2,m=1;BBBB"), None);
+        match p.feed(b"Ga=d,d=i,i=2").unwrap() {
+            Event::Delete(control) => {
+                assert_eq!(control.delete, b'i');
+                assert_eq!(control.id, 2);
+            }
+            other => panic!("expected the delete, got {other:?}"),
+        }
+
+        // The abandoned chunks must not leak into the next transmission.
+        let rgba = [0x11u8, 0x22, 0x33, 0xff];
+        let b64 = BASE64.encode(rgba);
+        let cmd = format!("Ga=T,f=32,s=1,v=1,i=3;{b64}");
+        match p.feed(cmd.as_bytes()).unwrap() {
+            Event::Image(img) => {
+                assert_eq!(img.id, 3);
+                assert_eq!(img.data, rgba);
+            }
+            other => panic!("expected a fresh image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_cell_coordinates_roundtrip_and_legacy_frames_stay_zero() {
+        let cell = ImageDelete::from_control(&Control::parse(b"Ga=d,d=p,x=2,y=4").unwrap());
+        assert_eq!(cell.target, b'p');
+        assert_eq!((cell.cell_x, cell.cell_y), (2, 4));
+        assert_eq!(cell.placement, 0);
+        let encoded = cell.encode();
+        assert_eq!(encoded.len(), DELETE_FRAME_WITH_CELLS_LEN);
+        assert_eq!(ImageDelete::decode(&encoded), Some(cell));
+        assert_eq!(
+            ImageDelete::decode(&encoded[..DELETE_FRAME_LEN])
+                .unwrap()
+                .cell_x,
+            0
+        );
+        assert_eq!(
+            ImageDelete::decode(&encoded[..LEGACY_DELETE_FRAME_LEN])
+                .unwrap()
+                .cell_y,
+            0
+        );
     }
 }

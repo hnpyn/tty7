@@ -172,19 +172,24 @@ fn grid_holds(term: &Term<EventProxy>, size: TermSize) -> bool {
         && term.screen_lines() == size.rows.max(MIN_SCREEN_LINES)
 }
 
-/// Snapshot the cursor's scroll-stable `(anchor_row, anchor_col)` under `term`'s
-/// lock, returning `None` if the reader was asked to quit.
+/// Snapshot the cursor under `term`'s lock, returning `None` if the reader was
+/// asked to quit.
+///
+/// `abs_row` is `history_size + cursor_line`. `screen_origin` is active-screen
+/// row 0 (`history_size`). Neither subtracts `display_offset`: a graphic or a
+/// `d=p` that arrives while the user is reviewing history stays on the active
+/// screen, not on the scrollback row under the viewport.
 ///
 /// If the VT processor is currently inside a synchronized update (`?2026h`),
 /// cursor moves preceding the graphics command are still buffered inside
 /// `processor` rather than applied to `term.grid()`. Drain the sync buffer
 /// first so the anchor reflects the exact cursor cell, then re-enter sync so
 /// the remainder of the frame stays atomic until `?2026l`.
-fn capture_anchor(
+fn capture_graphics_cursor(
     term: &FairMutex<Term<EventProxy>>,
     processor: &mut ansi::Processor,
     quit: &AtomicBool,
-) -> Option<(i64, usize)> {
+) -> Option<crate::terminal::images::DeleteCursor> {
     use alacritty_terminal::grid::Dimensions as _;
     let mut term = term.lock();
     if quit.load(Ordering::SeqCst) {
@@ -195,13 +200,26 @@ fn capture_anchor(
         processor.stop_sync(&mut *term);
     }
     let grid = term.grid();
-    let row = grid.history_size() as i64 - grid.display_offset() as i64
-        + i64::from(grid.cursor.point.line.0);
-    let col = grid.cursor.point.column.0;
+    let history = grid.history_size();
+    let line = grid.cursor.point.line.0;
+    let cursor = crate::terminal::images::DeleteCursor {
+        abs_row: history as i64 + i64::from(line),
+        col: grid.cursor.point.column.0,
+        screen_origin: history as i64,
+    };
     if was_synced {
         processor.advance(&mut *term, b"\x1b[?2026h");
     }
-    Some((row, col))
+    Some(cursor)
+}
+
+/// Snapshot the cursor's scroll-stable `(anchor_row, anchor_col)`.
+fn capture_anchor(
+    term: &FairMutex<Term<EventProxy>>,
+    processor: &mut ansi::Processor,
+    quit: &AtomicBool,
+) -> Option<(i64, usize)> {
+    capture_graphics_cursor(term, processor, quit).map(|cursor| (cursor.abs_row, cursor.col))
 }
 
 struct PaneHold {
@@ -887,9 +905,10 @@ impl RemoteTerminal {
                             // around it. Flush the pending text first so the grid
                             // cursor sits where the sender drew the image, then
                             // anchor the placement to that cell in scroll-stable
-                            // absolute-row coordinates (`history_size -
-                            // display_offset + cursor_line`), so it tracks
-                            // scrolling.
+                            // absolute-row coordinates (`history_size +
+                            // cursor_line`). `display_offset` is not subtracted:
+                            // a graphic that arrives while the user is reviewing
+                            // history stays on the active-screen cursor.
                             DaemonMsg::Image(frame) => {
                                 flush_batch!();
                                 if let Some(img) =
@@ -948,17 +967,26 @@ impl RemoteTerminal {
                                     }
                                 }
                             }
-                            // An `a=d` delete, lifted out the same way. Order with
-                            // the surrounding output does not matter for a delete
-                            // (it targets by id/placement, not cursor position),
-                            // but flushing keeps a delete-then-retransmit in the
-                            // same read from racing its own replacement.
+                            // An `a=d` delete, lifted out the same way. Flushing keeps
+                            // a delete-then-retransmit in the same read from racing
+                            // its own replacement. `d=p` / `d=P` also need the cursor
+                            // cell (`x=0` / `y=0` means that axis).
                             DaemonMsg::DeleteImage(sel) => {
                                 flush_batch!();
                                 if let Some(del) =
                                     tty7_core::core::kitty_graphics::ImageDelete::decode(&sel)
                                 {
-                                    image_decoder.delete(&del);
+                                    let cursor = if matches!(del.target, b'p' | b'P') {
+                                        let Some(cursor) =
+                                            capture_graphics_cursor(&term, &mut processor, &quit)
+                                        else {
+                                            return;
+                                        };
+                                        Some(cursor)
+                                    } else {
+                                        None
+                                    };
+                                    image_decoder.delete_covering(&del, cursor);
                                     proxy.send_event(AlacEvent::Wakeup);
                                 }
                             }
@@ -3533,6 +3561,65 @@ mod osc_tests {
         assert_eq!(
             scan(&[b"\x1b]0;title\x1b]9;After title\x07"]),
             vec![(None, "After title".to_string())]
+        );
+    }
+}
+
+#[cfg(test)]
+mod graphics_anchor_tests {
+    use super::*;
+    use alacritty_terminal::grid::Dimensions as _;
+
+    #[test]
+    fn delete_p_while_scrolled_targets_the_active_screen_not_the_scrollback() {
+        let (tx, _rx) = smol::channel::unbounded();
+        let proxy = EventProxy {
+            tx,
+            replaying: Arc::new(AtomicBool::new(false)),
+            wakeup_pending: Arc::new(AtomicBool::new(false)),
+        };
+        let config = terminal_config_from_user(&crate::core::config::Config::default());
+        let term = FairMutex::new(Term::new(config, &TermSize::new(20, 6), proxy));
+        let mut processor: ansi::Processor = ansi::Processor::new();
+        let history;
+        let offset;
+        let cursor_line;
+        {
+            let mut grid = term.lock();
+            for _ in 0..40 {
+                processor.advance(&mut *grid, b"line\r\n");
+            }
+            grid.scroll_display(alacritty_terminal::grid::Scroll::Top);
+            history = grid.grid().history_size();
+            offset = grid.grid().display_offset();
+            cursor_line = grid.grid().cursor.point.line.0;
+        }
+        assert!(
+            history > 0 && offset > 0,
+            "the viewport is reviewing scrollback"
+        );
+        let quit = AtomicBool::new(false);
+        let cursor = capture_graphics_cursor(&term, &mut processor, &quit).unwrap();
+        let anchor = capture_anchor(&term, &mut processor, &quit).unwrap();
+        let active = history as i64 + i64::from(cursor_line);
+        assert_eq!(anchor, (cursor.abs_row, cursor.col));
+        assert_eq!(
+            cursor.abs_row, active,
+            "Image and PlaceImage anchor on the active-screen cursor"
+        );
+        assert_ne!(
+            cursor.abs_row,
+            history as i64 - offset as i64 + i64::from(cursor_line),
+            "scrolling the viewport must not move a new image into the scrollback"
+        );
+        assert_eq!(
+            cursor.screen_origin, history as i64,
+            "y= is counted from active-screen row 0"
+        );
+        assert_ne!(
+            cursor.screen_origin,
+            history as i64 - offset as i64,
+            "a scrolled viewport must not retarget d=p into the scrollback"
         );
     }
 }
