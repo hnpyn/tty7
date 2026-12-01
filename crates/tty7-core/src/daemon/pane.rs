@@ -9106,6 +9106,7 @@ mod tests {
                         cols: 10,
                         rows: 5,
                         unicode_placeholder: true,
+                        ..Default::default()
                     }
                 );
             }

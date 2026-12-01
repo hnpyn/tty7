@@ -530,6 +530,14 @@ pub struct Control {
     pub cols: u32,
     /// `r=` — rows to display down (0 = derive from pixels).
     pub rows: u32,
+    /// `x=` / `y=` / `w=` / `h=` — source-image pixel crop rect for `a=p` (0 = full extent).
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    /// `X=` / `Y=` — sub-cell pixel offset within the anchor cell for `a=p`.
+    pub cell_x: u32,
+    pub cell_y: u32,
     /// `m=1` — more chunks follow.
     pub more: bool,
     /// `d=` — delete target (only meaningful for `a=d`).
@@ -559,6 +567,12 @@ impl Default for Control {
             height: 0,
             cols: 0,
             rows: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
             more: false,
             delete: 0,
             quiet: 0,
@@ -624,6 +638,12 @@ impl Control {
                 b"v" => c.height = num(),
                 b"c" => c.cols = num(),
                 b"r" => c.rows = num(),
+                b"x" => c.src_x = num(),
+                b"y" => c.src_y = num(),
+                b"w" => c.src_w = num(),
+                b"h" => c.src_h = num(),
+                b"X" => c.cell_x = num(),
+                b"Y" => c.cell_y = num(),
                 b"m" => c.more = val == b"1",
                 b"d" => c.delete = val.first().copied().unwrap_or(0),
                 // Clamp rather than truncate: `q=256` must not wrap to 0 and
@@ -1107,8 +1127,11 @@ const DELETE_FRAME_LEN: usize = 1 + 3 * 4;
 /// Byte length of the legacy v6 `ImageDelete` frame without the trailing `number` field.
 const LEGACY_DELETE_FRAME_LEN: usize = 1 + 2 * 4;
 
-/// Byte length of an [`ImagePlacement::encode`] frame: five `u32` fields plus the `U=1` flag byte.
-const PLACEMENT_FRAME_LEN: usize = 5 * 4 + 1;
+/// Legacy byte length of an [`ImagePlacement::encode`] frame without crop/offset fields.
+const LEGACY_PLACEMENT_FRAME_LEN: usize = 5 * 4 + 1;
+/// Full byte length of an [`ImagePlacement::encode`] frame: legacy 21 bytes plus
+/// six `u32` crop/offset fields (`src_x`, `src_y`, `src_w`, `src_h`, `cell_x`, `cell_y`).
+const PLACEMENT_FRAME_LEN: usize = LEGACY_PLACEMENT_FRAME_LEN + 6 * 4;
 
 /// A delete request distilled from an `a=d` command, in the compact form the
 /// daemon forwards to the client's image store. Carries the `d=` selector byte
@@ -1168,7 +1191,7 @@ impl ImageDelete {
 
 /// A placement request distilled from an `a=p` command, forwarded out-of-band
 /// to the client's image store in stream order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImagePlacement {
     pub id: u32,
     pub number: u32,
@@ -1176,6 +1199,12 @@ pub struct ImagePlacement {
     pub cols: u32,
     pub rows: u32,
     pub unicode_placeholder: bool,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub cell_x: u32,
+    pub cell_y: u32,
 }
 
 impl ImagePlacement {
@@ -1187,10 +1216,17 @@ impl ImagePlacement {
             cols: c.cols,
             rows: c.rows,
             unicode_placeholder: c.unicode_placeholder,
+            src_x: c.src_x,
+            src_y: c.src_y,
+            src_w: c.src_w,
+            src_h: c.src_h,
+            cell_x: c.cell_x,
+            cell_y: c.cell_y,
         }
     }
 
-    /// A fixed 21-byte frame: five `u32` fields (LE) plus the `U=1` flag byte.
+    /// A 45-byte frame: five `u32` fields (LE), the `U=1` flag byte, then six
+    /// `u32` crop/offset fields (`src_x`, `src_y`, `src_w`, `src_h`, `cell_x`, `cell_y`).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(PLACEMENT_FRAME_LEN);
         out.extend_from_slice(&self.id.to_le_bytes());
@@ -1199,14 +1235,33 @@ impl ImagePlacement {
         out.extend_from_slice(&self.cols.to_le_bytes());
         out.extend_from_slice(&self.rows.to_le_bytes());
         out.push(u8::from(self.unicode_placeholder));
+        out.extend_from_slice(&self.src_x.to_le_bytes());
+        out.extend_from_slice(&self.src_y.to_le_bytes());
+        out.extend_from_slice(&self.src_w.to_le_bytes());
+        out.extend_from_slice(&self.src_h.to_le_bytes());
+        out.extend_from_slice(&self.cell_x.to_le_bytes());
+        out.extend_from_slice(&self.cell_y.to_le_bytes());
         out
     }
 
+    /// Decodes either a full 45-byte frame (or longer future extension) or a
+    /// legacy 21-byte frame (with crop/offset fields defaulting to 0).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < PLACEMENT_FRAME_LEN {
-            return None;
-        }
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let (src_x, src_y, src_w, src_h, cell_x, cell_y) = if bytes.len() >= PLACEMENT_FRAME_LEN {
+            (
+                u32_at(21),
+                u32_at(25),
+                u32_at(29),
+                u32_at(33),
+                u32_at(37),
+                u32_at(41),
+            )
+        } else if bytes.len() == LEGACY_PLACEMENT_FRAME_LEN {
+            (0, 0, 0, 0, 0, 0)
+        } else {
+            return None;
+        };
         Some(Self {
             id: u32_at(0),
             number: u32_at(4),
@@ -1214,6 +1269,12 @@ impl ImagePlacement {
             cols: u32_at(12),
             rows: u32_at(16),
             unicode_placeholder: bytes[20] != 0,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            cell_x,
+            cell_y,
         })
     }
 }
@@ -2074,6 +2135,25 @@ mod tests {
                 cols: 10,
                 rows: 5,
                 unicode_placeholder: true,
+                ..Default::default()
+            }))
+        );
+        // Crop and sub-cell offset keys (`x/y/w/h/X/Y`) flow into `ImagePlacement`.
+        assert_eq!(
+            p.feed(b"Ga=p,i=7,p=99,c=66,r=1,z=0,C=1,q=2,x=10,y=200,w=615,h=22,X=3,Y=4;"),
+            Some(Event::Place(ImagePlacement {
+                id: 7,
+                number: 0,
+                placement: 99,
+                cols: 66,
+                rows: 1,
+                unicode_placeholder: false,
+                src_x: 10,
+                src_y: 200,
+                src_w: 615,
+                src_h: 22,
+                cell_x: 3,
+                cell_y: 4,
             }))
         );
         // Without `i=` or `I=`, a bare `a=p` has nothing to target and is dropped.
@@ -2402,11 +2482,31 @@ mod tests {
         for cmd in [
             &b"Ga=p,i=11,p=3,c=20,r=10"[..],
             &b"Ga=p,U=1,i=12,I=4,p=5,c=30,r=15"[..],
+            &b"Ga=p,i=13,p=6,c=66,r=1,x=8,y=200,w=615,h=22,X=2,Y=5"[..],
         ] {
             let ctrl = Control::parse(cmd).unwrap();
             let place = ImagePlacement::from_control(&ctrl);
             let encoded = place.encode();
+            assert_eq!(encoded.len(), PLACEMENT_FRAME_LEN);
             assert_eq!(ImagePlacement::decode(&encoded), Some(place));
+            // Legacy 21-byte frame decodes with zeroed crop/offset fields.
+            assert_eq!(
+                ImagePlacement::decode(&encoded[..LEGACY_PLACEMENT_FRAME_LEN]),
+                Some(ImagePlacement {
+                    src_x: 0,
+                    src_y: 0,
+                    src_w: 0,
+                    src_h: 0,
+                    cell_x: 0,
+                    cell_y: 0,
+                    ..place
+                })
+            );
+            // Truncated legacy or truncated extended frames are rejected.
+            assert_eq!(
+                ImagePlacement::decode(&encoded[..LEGACY_PLACEMENT_FRAME_LEN - 1]),
+                None
+            );
             assert_eq!(ImagePlacement::decode(&encoded[..encoded.len() - 1]), None);
         }
     }

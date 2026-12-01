@@ -353,16 +353,34 @@ fn grid_holds(term: &Term<EventProxy>, size: TermSize) -> bool {
 
 /// Snapshot the cursor's scroll-stable `(anchor_row, anchor_col)` under `term`'s
 /// lock, returning `None` if the reader was asked to quit.
-fn capture_anchor(term: &FairMutex<Term<EventProxy>>, quit: &AtomicBool) -> Option<(i64, usize)> {
+///
+/// If the VT processor is currently inside a synchronized update (`?2026h`),
+/// cursor moves preceding the graphics command are still buffered inside
+/// `processor` rather than applied to `term.grid()`. Drain the sync buffer
+/// first so the anchor reflects the exact cursor cell, then re-enter sync so
+/// the remainder of the frame stays atomic until `?2026l`.
+fn capture_anchor(
+    term: &FairMutex<Term<EventProxy>>,
+    processor: &mut ansi::Processor,
+    quit: &AtomicBool,
+) -> Option<(i64, usize)> {
     use alacritty_terminal::grid::Dimensions as _;
-    let term = term.lock();
+    let mut term = term.lock();
     if quit.load(Ordering::SeqCst) {
         return None;
+    }
+    let was_synced = processor.sync_timeout().sync_timeout().is_some();
+    if was_synced {
+        processor.stop_sync(&mut *term);
     }
     let grid = term.grid();
     let row = grid.history_size() as i64 - grid.display_offset() as i64
         + i64::from(grid.cursor.point.line.0);
-    Some((row, grid.cursor.point.column.0))
+    let col = grid.cursor.point.column.0;
+    if was_synced {
+        processor.advance(&mut *term, b"\x1b[?2026h");
+    }
+    Some((row, col))
 }
 
 /// What the sender thread needs to report a link that stopped taking input.
@@ -1752,7 +1770,9 @@ impl RemoteTerminal {
                                         if !img.display || img.unicode_placeholder {
                                             (0, 0)
                                         } else {
-                                            let Some(anchor) = capture_anchor(&term, &quit) else {
+                                            let Some(anchor) =
+                                                capture_anchor(&term, &mut processor, &quit)
+                                            else {
                                                 return;
                                             };
                                             anchor
@@ -1780,7 +1800,9 @@ impl RemoteTerminal {
                                     {
                                         (0, 0)
                                     } else {
-                                        let Some(anchor) = capture_anchor(&term, &quit) else {
+                                        let Some(anchor) =
+                                            capture_anchor(&term, &mut processor, &quit)
+                                        else {
                                             return;
                                         };
                                         anchor
@@ -6794,6 +6816,80 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(got, "abc", "dangling BSU must flush on the sync deadline");
+    }
+
+    #[test]
+    fn synchronized_update_anchors_direct_placements_at_in_frame_cursor() {
+        use tty7_core::core::kitty_graphics::{Image, ImagePlacement, WireFormat};
+
+        crate::core::config::pin_test_config_dir();
+        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+
+        let img = Image {
+            id: 42,
+            number: 0,
+            placement: 0,
+            width: 2,
+            height: 2,
+            cols: 0,
+            rows: 0,
+            data: vec![0xff; 16],
+            format: WireFormat::Rgba,
+            compressed: false,
+            display: false,
+            unicode_placeholder: false,
+        };
+        let slice0 = ImagePlacement {
+            id: 42,
+            placement: 101,
+            cols: 10,
+            rows: 1,
+            src_w: 2,
+            src_h: 1,
+            ..Default::default()
+        };
+        let slice1 = ImagePlacement {
+            placement: 102,
+            src_y: 1,
+            ..slice0
+        };
+        for msg in [
+            DaemonMsg::Output(b"\x1b[3;5H".to_vec()),
+            DaemonMsg::Output(b"\x1b[?2026h\x1b[8;11H".to_vec()),
+            DaemonMsg::Image(img.encode_frame()),
+            DaemonMsg::PlaceImage(slice0.encode()),
+            DaemonMsg::Output(b"\x1b[9;11H".to_vec()),
+            DaemonMsg::PlaceImage(slice1.encode()),
+            DaemonMsg::Output(b"\x1b[3;5H\x1b[?2026l".to_vec()),
+        ] {
+            msg.encode(&mut daemon_side).unwrap();
+        }
+        daemon_side.flush().unwrap();
+
+        let images = term.images();
+        let mut anchors = Vec::new();
+        for _ in 0..400 {
+            let (_, placed) = images.take_paint_state();
+            if placed.len() == 2 {
+                anchors = placed
+                    .iter()
+                    .map(|p| (p.placement, p.anchor_row, p.anchor_col))
+                    .collect();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            anchors,
+            vec![(101, 7, 10), (102, 8, 10)],
+            "placements inside ?2026h must anchor to their own CUP positions, not the pre-BSU cursor"
+        );
+        let t = term.term.lock();
+        assert_eq!(
+            (t.grid().cursor.point.line.0, t.grid().cursor.point.column.0),
+            (2, 4)
+        );
     }
 
     #[test]

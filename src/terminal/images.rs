@@ -40,11 +40,11 @@ use smallvec::SmallVec;
 
 use tty7_core::core::kitty_graphics::{Image, ImageDelete, ImagePlacement, WireFormat};
 
-/// Cap on direct placements retained at once. A browser deletes-then-transmits
-/// every frame, so the live set is tiny; this only bounds a sender that
-/// transmits without ever deleting, dropping the oldest rather than growing
-/// without limit.
-const MAX_IMAGES: usize = 256;
+/// Cap on direct placements retained at once. Multiplexers like `herdr` slice
+/// each image into one `r=1` placement per row sharing a single cached texture,
+/// so 1024 accommodates many sliced images while still bounding a sender that
+/// transmits without ever deleting.
+const MAX_IMAGES: usize = 1024;
 
 /// Cap on stored (cached) images retained per pane.
 const MAX_STORED_IMAGES: usize = 256;
@@ -53,10 +53,10 @@ const MAX_STORED_IMAGES: usize = 256;
 const MAX_STORED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Cap on virtual placements (`U=1`) retained per pane.
-const MAX_VIRTUAL_PLACEMENTS: usize = MAX_IMAGES * 4;
+const MAX_VIRTUAL_PLACEMENTS: usize = 1024;
 
 /// Cap on pending direct `a=p` placements waiting on an in-flight `a=t` decode.
-const MAX_PENDING_DIRECT: usize = 64;
+const MAX_PENDING_DIRECT: usize = 512;
 
 /// One image directly placed on the grid (`a=T` or `a=p` with `U=0`), ready to blit.
 #[derive(Clone)]
@@ -76,6 +76,15 @@ pub struct PlacedImage {
     /// from the pixel size and the cell size at paint time".
     pub cols: u32,
     pub rows: u32,
+    /// Source-image pixel crop rect (`x=`, `y=`, `w=`, `h=`); `0` for `src_w`/`src_h`
+    /// means "to the right/bottom edge of the image".
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    /// Sub-cell pixel offset within the anchor cell (`X=`, `Y=`).
+    pub cell_x: u32,
+    pub cell_y: u32,
     /// The kitty image id (`i=`), image number (`I=`), and placement id (`p=`),
     /// for targeted deletes. `id == 0 && number == 0` is an anonymous image,
     /// removable only by a delete-all.
@@ -88,6 +97,37 @@ pub struct PlacedImage {
     /// cached image when both exist so retirement tracks atlas residency across
     /// all live references.
     pub painted: Arc<AtomicBool>,
+}
+
+impl PlacedImage {
+    fn from_placement(
+        data: Arc<RenderImage>,
+        (anchor_row, anchor_col): (i64, usize),
+        (width_px, height_px): (u32, u32),
+        (id, number): (u32, u32),
+        placement: ImagePlacement,
+        painted: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            data,
+            anchor_row,
+            anchor_col,
+            width_px,
+            height_px,
+            cols: placement.cols,
+            rows: placement.rows,
+            src_x: placement.src_x,
+            src_y: placement.src_y,
+            src_w: placement.src_w,
+            src_h: placement.src_h,
+            cell_x: placement.cell_x,
+            cell_y: placement.cell_y,
+            id,
+            number,
+            placement: placement.placement,
+            painted,
+        }
+    }
 }
 
 /// Pixel and requested cell-span dimensions of a resolved virtual placement,
@@ -501,6 +541,12 @@ impl ImageStore {
                         height_px,
                         cols: frame.img.cols,
                         rows: frame.img.rows,
+                        src_x: 0,
+                        src_y: 0,
+                        src_w: 0,
+                        src_h: 0,
+                        cell_x: 0,
+                        cell_y: 0,
                         id: store_key.unwrap_or(0),
                         number: frame.img.number,
                         placement: frame.img.placement,
@@ -528,19 +574,14 @@ impl ImageStore {
             inner.pending_direct = remaining;
             for pending in matched {
                 inner.push_placed(
-                    PlacedImage {
-                        data: data.clone(),
-                        anchor_row: pending.anchor_row,
-                        anchor_col: pending.anchor_col,
-                        width_px,
-                        height_px,
-                        cols: pending.placement.cols,
-                        rows: pending.placement.rows,
-                        id: key,
-                        number: frame.img.number,
-                        placement: pending.placement.placement,
-                        painted: painted.clone(),
-                    },
+                    PlacedImage::from_placement(
+                        data.clone(),
+                        (pending.anchor_row, pending.anchor_col),
+                        (width_px, height_px),
+                        (key, frame.img.number),
+                        pending.placement,
+                        painted.clone(),
+                    ),
                     &mut removed,
                 );
             }
@@ -637,19 +678,14 @@ impl ImageStore {
         };
         let mut removed = Vec::new();
         inner.push_placed(
-            PlacedImage {
+            PlacedImage::from_placement(
                 data,
-                anchor_row,
-                anchor_col,
-                width_px,
-                height_px,
-                cols: placement.cols,
-                rows: placement.rows,
-                id: key,
-                number,
-                placement: placement.placement,
+                (anchor_row, anchor_col),
+                (width_px, height_px),
+                (key, number),
+                placement,
                 painted,
-            },
+            ),
             &mut removed,
         );
         inner.retire_candidates(removed);
@@ -1547,6 +1583,12 @@ mod tests {
             height_px: h,
             cols: 0,
             rows: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
             id,
             number: 0,
             placement,
@@ -1562,6 +1604,7 @@ mod tests {
             cols,
             rows,
             unicode_placeholder: false,
+            ..Default::default()
         }
     }
 
@@ -1573,6 +1616,7 @@ mod tests {
             cols,
             rows,
             unicode_placeholder: true,
+            ..Default::default()
         }
     }
 
@@ -2395,5 +2439,47 @@ mod tests {
         assert!(placed.is_empty());
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &data));
+    }
+
+    #[test]
+    fn direct_placement_preserves_crop_and_offset_both_pending_and_immediate() {
+        let store = ImageStore::new();
+        let slice1 = ImagePlacement {
+            id: 7,
+            placement: 101,
+            cols: 66,
+            rows: 1,
+            src_x: 4,
+            src_y: 22,
+            src_w: 615,
+            src_h: 22,
+            cell_x: 2,
+            cell_y: 3,
+            ..Default::default()
+        };
+        let slice2 = ImagePlacement {
+            placement: 102,
+            src_y: 44,
+            ..slice1
+        };
+
+        // Slice 1 arrives before decode finishes (pending_direct path).
+        assert!(!store.place_from_command(slice1, 8, 112));
+        let decoded = decode(&mut red_pixel()).unwrap();
+        store.insert_image(transmit_frame(7), decoded);
+        // Slice 2 arrives after decode finishes (immediate path).
+        assert!(store.place_from_command(slice2, 9, 112));
+
+        let (_, placed) = store.take_paint_state();
+        assert_eq!(placed.len(), 2);
+        for (got, want, row) in [(&placed[0], slice1, 8), (&placed[1], slice2, 9)] {
+            assert_eq!((got.anchor_row, got.anchor_col), (row, 112));
+            assert_eq!((got.cols, got.rows), (want.cols, want.rows));
+            assert_eq!(
+                (got.src_x, got.src_y, got.src_w, got.src_h),
+                (want.src_x, want.src_y, want.src_w, want.src_h)
+            );
+            assert_eq!((got.cell_x, got.cell_y), (want.cell_x, want.cell_y));
+        }
     }
 }

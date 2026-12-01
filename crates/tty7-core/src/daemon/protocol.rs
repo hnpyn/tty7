@@ -1986,6 +1986,7 @@ mod tests {
                     cols: 4,
                     rows: 5,
                     unicode_placeholder: true,
+                    ..Default::default()
                 }
                 .encode(),
             ),
