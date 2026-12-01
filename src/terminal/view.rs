@@ -1705,6 +1705,7 @@ impl TerminalView {
             }
         };
         if let Some(mut text) = text {
+            text = tty7_core::core::kitty_graphics::strip_unicode_placeholders(&text);
             if cfg.clipboard_trim_trailing_spaces {
                 text = trim_trailing_spaces(&text);
             }
@@ -4685,6 +4686,8 @@ mod gpui_tests {
             data: vec![0xff, 0x00, 0x00, 0xff],
             format: WireFormat::Rgba,
             compressed: false,
+            display: true,
+            unicode_placeholder: false,
         };
         let (data, width_px, height_px) = crate::terminal::images::decode(&mut img).unwrap();
         crate::terminal::images::PlacedImage {
@@ -4696,6 +4699,7 @@ mod gpui_tests {
             cols: 0,
             rows: 0,
             id: 1,
+            number: 0,
             placement: 0,
             painted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }

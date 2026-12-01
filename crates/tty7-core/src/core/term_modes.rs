@@ -46,6 +46,8 @@ pub enum Query {
     /// `CSI ? 2031 $ p`: DECRQM for colour-scheme update notifications, with
     /// whether mode 2031 was on at the point in the stream the query arrived.
     ColorSchemeMode { set: bool },
+    /// `CSI > q` / `CSI > 0 q`: XTVERSION terminal name and version query.
+    XtVersion,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +174,13 @@ impl TerminalModes {
                         if marker == 0 && matches!(self.params.as_slice(), b"" | b"0") {
                             self.queries.push(Query::DeviceAttributes);
                             on_query(i + 1, Query::DeviceAttributes);
+                        }
+                        self.state = State::Text;
+                    }
+                    b'q' if !dollar => {
+                        if marker == b'>' && self.params.iter().all(|&b| b == b'0') {
+                            self.queries.push(Query::XtVersion);
+                            on_query(i + 1, Query::XtVersion);
                         }
                         self.state = State::Text;
                     }
@@ -367,5 +376,21 @@ mod tests {
         assert!(!modes.is_on(COLOR_SCHEME_UPDATES));
         feed(&mut modes, b"31h");
         assert!(modes.is_on(COLOR_SCHEME_UPDATES));
+    }
+
+    #[test]
+    fn spots_xtversion_queries() {
+        let mut modes = TerminalModes::new();
+        // Plain, explicit 0, leading zeros, and split across chunks match; non-zero or other markers do not.
+        feed(
+            &mut modes,
+            b"\x1b[>q\x1b[>0q\x1b[>00q\x1b[>1q\x1b[>01q\x1b[q\x1b[?q\x1b[>0$q\x1b[>",
+        );
+        assert_eq!(
+            modes.take_queries(),
+            [Query::XtVersion, Query::XtVersion, Query::XtVersion]
+        );
+        feed(&mut modes, b"q");
+        assert_eq!(modes.take_queries(), [Query::XtVersion]);
     }
 }

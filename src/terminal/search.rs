@@ -115,6 +115,16 @@ fn anchor_row(history: usize, point: &Point) -> i64 {
     history as i64 + point.line.0 as i64
 }
 
+fn sanitize_search_seed(text: &str) -> Option<String> {
+    let stripped = tty7_core::core::kitty_graphics::strip_unicode_placeholders(text);
+    let trimmed = stripped.trim_matches(['\n', '\r']);
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 impl TerminalView {
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fresh = self.search.is_none();
@@ -163,12 +173,7 @@ impl TerminalView {
 
     fn selected_search_seed(&self) -> Option<String> {
         let text = self.terminal.term.lock().selection_to_string()?;
-        let trimmed = text.trim_matches(['\n', '\r']);
-        if trimmed.is_empty() || trimmed.contains('\n') {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
+        sanitize_search_seed(&text)
     }
 
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3261,5 +3266,22 @@ mod tests {
             let spaced: Vec<_> = asked.iter().filter(|p| p.contains(' ')).collect();
             assert_eq!(spaced.len(), 1, "{needle:?} asked {asked:?}");
         }
+    }
+
+    #[test]
+    fn search_seed_strips_kitty_unicode_placeholders() {
+        use tty7_core::core::kitty_graphics::{PLACEHOLDER_CHAR, PLACEHOLDER_DIACRITICS};
+
+        let only_ph = format!(
+            "{p}{r0}{c0}{p}{r0}{c1}",
+            p = PLACEHOLDER_CHAR,
+            r0 = PLACEHOLDER_DIACRITICS[0],
+            c0 = PLACEHOLDER_DIACRITICS[0],
+            c1 = PLACEHOLDER_DIACRITICS[1],
+        );
+        assert_eq!(sanitize_search_seed(&only_ph), None);
+
+        let mixed = format!("foo{only_ph}bar\n");
+        assert_eq!(sanitize_search_seed(&mixed), Some("foobar".to_string()));
     }
 }

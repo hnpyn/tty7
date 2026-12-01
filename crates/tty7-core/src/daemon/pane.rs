@@ -1135,6 +1135,10 @@ fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>, 
                 let len = frame.len();
                 fan_out_one(st, DaemonMsg::Image(frame), len, gate);
             }
+            GraphicsFrame::Place(sel) => {
+                let len = sel.len();
+                fan_out_one(st, DaemonMsg::PlaceImage(sel), len, gate);
+            }
             GraphicsFrame::Delete(sel) => notify(st, DaemonMsg::DeleteImage(sel)),
         }
     }
@@ -1484,6 +1488,7 @@ fn drain_then_report(
 enum GraphicsFrame {
     Output(Vec<u8>),
     Image(Vec<u8>),
+    Place(Vec<u8>),
     Delete(Vec<u8>),
 }
 
@@ -1531,6 +1536,9 @@ fn process_graphics_output(
                         if let Some(image) = transfer.resolve() {
                             push_image_frame(frames, image.encode_frame());
                         }
+                    }
+                    Segment::Place(place) => {
+                        frames.push(GraphicsFrame::Place(place.encode()));
                     }
                     Segment::Delete(delete) => {
                         frames.push(GraphicsFrame::Delete(delete.encode()));
@@ -5261,6 +5269,71 @@ mod tests {
             other => panic!("expected DeleteImage, got {other:?}"),
         }
         assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"y"));
+    }
+
+    /// Separate transmit (`a=t`) and place (`a=p`) commands stay in exact stream
+    /// order relative to the surrounding text output.
+    #[test]
+    fn reader_forwards_transmit_and_place_in_stream_order() {
+        use crate::core::kitty_graphics::{Image, ImagePlacement};
+        use base64::Engine as _;
+
+        let state = Arc::new(Mutex::new(test_state(true)));
+        let (sub_tx, sub_rx) = output_pipe();
+        state.lock().unwrap().subscriber = Some(sub_tx);
+
+        let pixel = [0x11u8, 0x22, 0x33, 0xff];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pixel);
+        let stream = format!(
+            "pre\x1b_Ga=t,f=32,t=d,s=1,v=1,i=42;{b64}\x1b\\\
+             mid\x1b_Ga=p,U=1,i=42,p=7,c=10,r=5\x1b\\post"
+        );
+
+        let handle = DaemonPane::spawn_reader(
+            state.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(OutputGate::new()),
+            Box::new(std::io::Cursor::new(stream.into_bytes())),
+            null_writer(),
+            || false,
+            ForegroundProbes {
+                group: Box::new(|| None),
+                remote: Box::new(|| None),
+                agent: Box::new(|| None),
+                cwd: Box::new(|| None),
+            },
+            Arc::new(DeathReporter::new(|| {})),
+        );
+        handle.join().unwrap();
+
+        assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"pre"));
+        match sub_rx.try_recv() {
+            Ok(DaemonMsg::Image(frame)) => {
+                let img = Image::decode_frame_owned(frame).expect("decodable image");
+                assert_eq!(img.id, 42);
+                assert!(!img.display);
+            }
+            other => panic!("expected Image, got {other:?}"),
+        }
+        assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"mid"));
+        match sub_rx.try_recv() {
+            Ok(DaemonMsg::PlaceImage(sel)) => {
+                let p = ImagePlacement::decode(&sel).expect("decodable placement");
+                assert_eq!(
+                    p,
+                    ImagePlacement {
+                        id: 42,
+                        number: 0,
+                        placement: 7,
+                        cols: 10,
+                        rows: 5,
+                        unicode_placeholder: true,
+                    }
+                );
+            }
+            other => panic!("expected PlaceImage, got {other:?}"),
+        }
+        assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"post"));
     }
 
     #[test]

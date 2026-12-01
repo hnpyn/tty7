@@ -54,6 +54,8 @@ pub enum DaemonMsg {
     /// A kitty graphics image lifted out of the PTY stream. The payload is the
     /// compact binary frame, still compressed.
     Image(Vec<u8>),
+    /// A kitty graphics placement (`a=p`) lifted out of the PTY stream.
+    PlaceImage(Vec<u8>),
     /// A kitty graphics delete (`a=d`) lifted out of the PTY stream.
     DeleteImage(Vec<u8>),
     Cwd(PathBuf),
