@@ -97,7 +97,9 @@ fn render_segment(size: WinSize, bytes: &[u8]) -> String {
 
     let start = Point::new(term.topmost_line(), Column(0));
     let end = Point::new(term.bottommost_line(), term.last_column());
-    let text = term.bounds_to_string(start, end);
+    let text = tty7_core::core::kitty_graphics::strip_unicode_placeholders(
+        &term.bounds_to_string(start, end),
+    );
     trim_blank_edges(&text)
 }
 
@@ -253,5 +255,22 @@ mod tests {
         }]);
         assert!(text.starts_with("ok "), "{text:?}");
         assert!(text.ends_with("done"), "{text:?}");
+    }
+
+    #[test]
+    fn kitty_unicode_placeholders_are_stripped_from_plain_capture() {
+        use tty7_core::core::kitty_graphics::{PLACEHOLDER_CHAR, PLACEHOLDER_DIACRITICS};
+
+        let ph = format!(
+            "{p}{r0}{c0}{p}{r0}{c1}",
+            p = PLACEHOLDER_CHAR,
+            r0 = PLACEHOLDER_DIACRITICS[0],
+            c0 = PLACEHOLDER_DIACRITICS[0],
+            c1 = PLACEHOLDER_DIACRITICS[1],
+        );
+        // Placeholder-only output trims to empty; mixed output keeps surrounding text.
+        assert_eq!(plain(40, 4, &format!("{ph}\r\n")), "");
+        let mixed = format!("before {ph} after\r\n");
+        assert_eq!(plain(40, 4, &mixed), "before  after");
     }
 }

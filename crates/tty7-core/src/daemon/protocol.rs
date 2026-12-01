@@ -8,7 +8,7 @@ pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// A frame is a little-endian `u32` length, a one-byte kind, then the payload.
 const HEADER: usize = 5;
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 pub const FEATURE_PANE_OWNER: &str = "pane-owner";
 
@@ -1006,6 +1006,10 @@ pub enum DaemonMsg {
     /// pixel payload stays *compressed* on the wire — the client inflates — so a
     /// remote pane's frames don't balloon across the SSH tunnel.
     Image(Vec<u8>),
+    /// A kitty graphics placement (`a=p`) lifted out of the PTY stream daemon-side.
+    /// Payload is a compact placement frame
+    /// ([`crate::core::kitty_graphics::ImagePlacement::encode`]).
+    PlaceImage(Vec<u8>),
     /// A kitty graphics delete (`a=d`) lifted out of the PTY stream daemon-side.
     /// Payload is a compact selector frame
     /// ([`crate::core::kitty_graphics::ImageDelete::encode`]) telling the client
@@ -1126,6 +1130,9 @@ mod kind {
     pub const DELETE_IMAGE: u8 = 61;
     pub const CLIPBOARD_WRITE: u8 = 62;
     pub const LEASE_HOLDER: u8 = 63;
+    /// `PlaceImage` — a kitty graphics `a=p` placement lifted out of the stream.
+    /// Compact binary placement frame, like `IMAGE` / `DELETE_IMAGE`.
+    pub const PLACE_IMAGE: u8 = 64;
 }
 
 pub fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -1548,6 +1555,7 @@ impl DaemonMsg {
             DaemonMsg::Snapshot(bytes) => write_frame(w, kind::SNAPSHOT, bytes),
             DaemonMsg::Output(bytes) => write_frame(w, kind::OUTPUT, bytes),
             DaemonMsg::Image(frame) => write_frame(w, kind::IMAGE, frame),
+            DaemonMsg::PlaceImage(sel) => write_frame(w, kind::PLACE_IMAGE, sel),
             DaemonMsg::DeleteImage(sel) => write_frame(w, kind::DELETE_IMAGE, sel),
             DaemonMsg::ClipboardWrite(frame) => write_frame(w, kind::CLIPBOARD_WRITE, frame),
             DaemonMsg::Lease(by) => write_frame(w, kind::LEASE_HOLDER, &to_json(by)?),
@@ -1606,6 +1614,7 @@ impl DaemonMsg {
             kind::SNAPSHOT => DaemonMsg::Snapshot(payload),
             kind::OUTPUT => DaemonMsg::Output(payload),
             kind::IMAGE => DaemonMsg::Image(payload),
+            kind::PLACE_IMAGE => DaemonMsg::PlaceImage(payload),
             kind::DELETE_IMAGE => DaemonMsg::DeleteImage(payload),
             kind::CLIPBOARD_WRITE => DaemonMsg::ClipboardWrite(payload),
             kind::LEASE_HOLDER => DaemonMsg::Lease(from_json(&payload)?),
@@ -1948,6 +1957,11 @@ mod tests {
             DaemonMsg::Size(SIZE),
             DaemonMsg::Snapshot(vec![1, 2, 3, 0, 255]),
             DaemonMsg::Output((0u8..=255).collect()),
+            DaemonMsg::Image(vec![10, 20, 30, 40]),
+            DaemonMsg::PlaceImage(vec![
+                1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 1,
+            ]),
+            DaemonMsg::DeleteImage(vec![b'i', 7, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0]),
             DaemonMsg::Cwd(PathBuf::from("/home/u/dev")),
             DaemonMsg::Prompt {
                 active: true,
@@ -2868,7 +2882,7 @@ mod tests {
     #[test]
     fn the_local_daemon_does_not_claim_the_control_dialect() {
         let v = DaemonVersion::current();
-        assert_eq!(v.protocol, 6);
+        assert_eq!(v.protocol, 7);
         assert!(
             !v.has_feature(crate::daemon::control::feature::CONTROL),
             "the session daemon must not advertise a dialect it cannot serve"

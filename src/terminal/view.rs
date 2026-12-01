@@ -2542,6 +2542,7 @@ impl TerminalView {
             .term
             .lock()
             .selection_to_string()
+            .map(|t| tty7_core::core::kitty_graphics::strip_unicode_placeholders(&t))
             .filter(|t| !t.trim().is_empty())
     }
 
@@ -3815,6 +3816,7 @@ impl TerminalView {
             }
         };
         if let Some(mut text) = text {
+            text = tty7_core::core::kitty_graphics::strip_unicode_placeholders(&text);
             if cfg.clipboard_trim_trailing_spaces {
                 text = trim_trailing_spaces(&text);
             }
@@ -12098,6 +12100,8 @@ mod gpui_tests {
             data: vec![0xff, 0x00, 0x00, 0xff],
             format: WireFormat::Rgba,
             compressed: false,
+            display: true,
+            unicode_placeholder: false,
         };
         let (data, width_px, height_px) = crate::terminal::images::decode(&mut img).unwrap();
         crate::terminal::images::PlacedImage {
@@ -12109,6 +12113,7 @@ mod gpui_tests {
             cols: 0,
             rows: 0,
             id: 1,
+            number: 0,
             placement: 0,
             painted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -12163,6 +12168,65 @@ mod gpui_tests {
                     "a selection left pointing at purged rows clamps onto the \
                      viewport and copies whatever text moved into them"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn selection_text_strips_kitty_unicode_placeholders(cx: &mut TestAppContext) {
+        use tty7_core::core::kitty_graphics::{PLACEHOLDER_CHAR, PLACEHOLDER_DIACRITICS};
+
+        let (window, mut daemon) = harness(cx);
+        let ph_only = format!(
+            "{p}{r0}{c0}{p}{r0}{c1}",
+            p = PLACEHOLDER_CHAR,
+            r0 = PLACEHOLDER_DIACRITICS[0],
+            c0 = PLACEHOLDER_DIACRITICS[0],
+            c1 = PLACEHOLDER_DIACRITICS[1],
+        );
+        let mixed = format!("foo{ph_only}bar");
+        let stream = format!("{ph_only}\r\n{mixed}\r\n");
+        DaemonMsg::Output(stream.into_bytes())
+            .encode(&mut daemon)
+            .unwrap();
+
+        for _ in 0..200 {
+            let ready = window
+                .update(cx, |view, _, _| {
+                    view.terminal.term.lock().grid()[Line(1)][Column(0)].c == 'f'
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        window
+            .update(cx, |view, _, _| {
+                // Selecting only placeholder cells yields None.
+                {
+                    let mut sel = Selection::new(
+                        SelectionType::Simple,
+                        Point::new(Line(0), Column(0)),
+                        Side::Left,
+                    );
+                    sel.update(Point::new(Line(0), Column(10)), Side::Right);
+                    view.terminal.term.lock().selection = Some(sel);
+                }
+                assert_eq!(view.selection_text(), None);
+
+                // Selecting text mixed with placeholder cells strips the placeholders.
+                {
+                    let mut sel = Selection::new(
+                        SelectionType::Simple,
+                        Point::new(Line(1), Column(0)),
+                        Side::Left,
+                    );
+                    sel.update(Point::new(Line(1), Column(15)), Side::Right);
+                    view.terminal.term.lock().selection = Some(sel);
+                }
+                assert_eq!(view.selection_text().as_deref(), Some("foobar"));
             })
             .unwrap();
     }

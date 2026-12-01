@@ -1432,7 +1432,9 @@ impl RemoteTerminal {
                                 for (off, query) in query_cuts {
                                     if matches!(
                                         query,
-                                        Query::ColorScheme | Query::ColorSchemeMode { .. }
+                                        Query::ColorScheme
+                                            | Query::ColorSchemeMode { .. }
+                                            | Query::XtVersion
                                     ) {
                                         cuts.push((off, ReaderCut::Reply(query)));
                                     }
@@ -1730,7 +1732,44 @@ impl RemoteTerminal {
                                     // deferred to the worker thread but must land
                                     // at this position, not wherever the cursor has
                                     // scrolled to by the time inflate finishes.
-                                    let (anchor_row, anchor_col) = {
+                                    let (anchor_row, anchor_col) =
+                                        if !img.display || img.unicode_placeholder {
+                                            (0, 0)
+                                        } else {
+                                            use alacritty_terminal::grid::Dimensions as _;
+                                            let term = term.lock();
+                                            if quit.load(Ordering::SeqCst) {
+                                                return;
+                                            }
+                                            let grid = term.grid();
+                                            let row = grid.history_size() as i64
+                                                - grid.display_offset() as i64
+                                                + i64::from(grid.cursor.point.line.0);
+                                            (row, grid.cursor.point.column.0)
+                                        };
+                                    // Hand off without blocking the reader: the
+                                    // worker inflates, swaps, places, and wakes the
+                                    // view. Stale frames coalesce away there.
+                                    image_decoder.submit(
+                                        crate::terminal::images::PendingFrame {
+                                            img,
+                                            anchor_row,
+                                            anchor_col,
+                                        },
+                                    );
+                                }
+                            }
+                            // An `a=p` placement for a previously transmitted
+                            // image, lifted in exact stream order.
+                            DaemonMsg::PlaceImage(sel) => {
+                                flush_batch!();
+                                if let Some(placement) =
+                                    tty7_core::core::kitty_graphics::ImagePlacement::decode(&sel)
+                                {
+                                    let (anchor_row, anchor_col) = if placement.unicode_placeholder
+                                    {
+                                        (0, 0)
+                                    } else {
                                         use alacritty_terminal::grid::Dimensions as _;
                                         let term = term.lock();
                                         if quit.load(Ordering::SeqCst) {
@@ -1742,16 +1781,8 @@ impl RemoteTerminal {
                                             + i64::from(grid.cursor.point.line.0);
                                         (row, grid.cursor.point.column.0)
                                     };
-                                    // Hand off without blocking the reader: the
-                                    // worker inflates, swaps, places, and wakes the
-                                    // view. Stale frames coalesce away there.
-                                    image_decoder.submit(
-                                        crate::terminal::images::PendingFrame {
-                                            img,
-                                            anchor_row,
-                                            anchor_col,
-                                        },
-                                    );
+                                    image_decoder.place(placement, anchor_row, anchor_col);
+                                    proxy.send_event(AlacEvent::Wakeup);
                                 }
                             }
                             // An `a=d` delete, lifted out the same way. Order with
@@ -3948,6 +3979,10 @@ fn answer_stream_query(proxy: &EventProxy, query: Query) {
             proxy.send_event(AlacEvent::PtyWrite("\x1b[?2031;2$y".into()));
         }
         Query::ColorScheme => proxy.send_event(super::color_scheme::query_reply()),
+        Query::XtVersion => proxy.send_event(AlacEvent::PtyWrite(format!(
+            "\x1bP>|tty7 {}\x1b\\",
+            env!("CARGO_PKG_VERSION")
+        ))),
         Query::DeviceAttributes => {}
     }
 }
@@ -4422,7 +4457,9 @@ mod replay_tests {
         let forward = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 let drained = match &msg {
-                    DaemonMsg::Output(b) | DaemonMsg::Image(b) => b.len(),
+                    DaemonMsg::Output(b) | DaemonMsg::Image(b) | DaemonMsg::PlaceImage(b) => {
+                        b.len()
+                    }
                     _ => 0,
                 };
                 let ok = msg.encode(&mut daemon_write).is_ok();
@@ -6434,6 +6471,82 @@ mod tests {
             vec!["\x1b[?2031;2$y".to_string()],
             "the emulator's ?2031;0$y must be dropped before the channel, leaving the mode at the query"
         );
+    }
+
+    #[test]
+    fn xtversion_queries_reply_with_tty7_version() {
+        crate::core::config::pin_test_config_dir();
+        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+
+        // Plain, explicit 0, leading zeros, ignored >1q, and split across chunks.
+        DaemonMsg::Output(b"\x1b[>q\x1b[>0q\x1b[>00q\x1b[>1q\x1b[>".to_vec())
+            .encode(&mut daemon_side)
+            .unwrap();
+        DaemonMsg::Output(b"q".to_vec())
+            .encode(&mut daemon_side)
+            .unwrap();
+        daemon_side.flush().unwrap();
+
+        let expected = format!("\x1bP>|tty7 {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        let mut writes = Vec::new();
+        for _ in 0..200 {
+            while let Ok(ev) = term.events.try_recv() {
+                if let AlacEvent::PtyWrite(text) = ev {
+                    writes.push(text);
+                }
+            }
+            if writes.len() >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            writes,
+            vec![
+                expected.clone(),
+                expected.clone(),
+                expected.clone(),
+                expected
+            ]
+        );
+    }
+
+    #[test]
+    fn xtversion_and_da1_replies_stay_in_stream_order() {
+        crate::core::config::pin_test_config_dir();
+        let expected_xt = format!("\x1bP>|tty7 {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        let collect = |seq: &[u8]| -> Vec<String> {
+            let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+            let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+            DaemonMsg::Output(seq.to_vec())
+                .encode(&mut daemon_side)
+                .unwrap();
+            daemon_side.flush().unwrap();
+            let mut writes = Vec::new();
+            for _ in 0..200 {
+                while let Ok(ev) = term.events.try_recv() {
+                    if let AlacEvent::PtyWrite(text) = ev {
+                        writes.push(text);
+                    }
+                }
+                if writes.len() >= 2 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            writes
+        };
+
+        let xt_first = collect(b"\x1b[>q\x1b[c");
+        assert_eq!(xt_first.len(), 2);
+        assert_eq!(xt_first[0], expected_xt);
+        assert!(xt_first[1].starts_with("\x1b[?") && xt_first[1].ends_with('c'));
+
+        let da_first = collect(b"\x1b[c\x1b[>q");
+        assert_eq!(da_first.len(), 2);
+        assert!(da_first[0].starts_with("\x1b[?") && da_first[0].ends_with('c'));
+        assert_eq!(da_first[1], expected_xt);
     }
 
     #[test]

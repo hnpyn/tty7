@@ -436,6 +436,8 @@ pub enum Segment {
     /// A file/shm transmission the daemon must resolve into pixels before
     /// forwarding (local panes only). See [`MediumTransfer`].
     ImageFromMedium(MediumTransfer),
+    /// An `a=p` placement to forward out-of-band.
+    Place(ImagePlacement),
     /// A delete to forward out-of-band.
     Delete(ImageDelete),
 }
@@ -446,6 +448,7 @@ impl From<Event> for Segment {
             Event::Query { reply, .. } => Segment::Query(reply),
             Event::Image(img) => Segment::Image(img),
             Event::ImageFromMedium(t) => Segment::ImageFromMedium(t),
+            Event::Place(p) => Segment::Place(p),
             Event::Delete(c) => Segment::Delete(ImageDelete::from_control(&c)),
         }
     }
@@ -537,6 +540,8 @@ pub struct Control {
     pub offset: u32,
     /// `S=` — number of bytes to read from a file/shm object (0 = to end).
     pub size: u32,
+    /// `U=1` — create a virtual placement rendered via `U+10EEEE` Unicode placeholders.
+    pub unicode_placeholder: bool,
 }
 
 impl Default for Control {
@@ -559,6 +564,7 @@ impl Default for Control {
             quiet: 0,
             offset: 0,
             size: 0,
+            unicode_placeholder: false,
         }
     }
 }
@@ -625,6 +631,7 @@ impl Control {
                 b"q" => c.quiet = num().min(u8::MAX as u32) as u8,
                 b"O" => c.offset = num(),
                 b"S" => c.size = num(),
+                b"U" => c.unicode_placeholder = val == b"1",
                 _ => {} // unknown key: ignore
             }
         }
@@ -681,6 +688,10 @@ pub struct Image {
     pub format: WireFormat,
     /// Whether [`data`](Image::data) is still zlib-compressed (`o=z`).
     pub compressed: bool,
+    /// `true` for `a=T` (transmit and display); `false` for `a=t` (transmit only).
+    pub display: bool,
+    /// `U=1` — virtual placement rendered via `U+10EEEE` Unicode placeholders.
+    pub unicode_placeholder: bool,
 }
 
 impl Image {
@@ -790,7 +801,10 @@ impl Image {
             WireFormat::Rgba => 32,
             WireFormat::Png => 100,
         });
-        out.push(u8::from(self.compressed));
+        let flags = u8::from(self.compressed)
+            | (u8::from(!self.display) << 1)
+            | (u8::from(self.unicode_placeholder) << 2);
+        out.push(flags);
         out.extend_from_slice(&self.data);
         out
     }
@@ -806,6 +820,10 @@ impl Image {
             100 => WireFormat::Png,
             _ => WireFormat::Rgba,
         };
+        let flags = bytes[29];
+        let compressed = flags & FLAG_COMPRESSED != 0;
+        let display = flags & FLAG_TRANSMIT_ONLY == 0;
+        let unicode_placeholder = flags & FLAG_UNICODE_PLACEHOLDER != 0;
         Some(Image {
             id: u32_at(0),
             number: u32_at(4),
@@ -815,7 +833,9 @@ impl Image {
             cols: u32_at(20),
             rows: u32_at(24),
             format,
-            compressed: bytes[29] != 0,
+            compressed,
+            display,
+            unicode_placeholder,
             data: bytes[HEADER_LEN..].to_vec(),
         })
     }
@@ -844,7 +864,10 @@ impl Image {
             100 => WireFormat::Png,
             _ => WireFormat::Rgba,
         };
-        let compressed = frame[29] != 0;
+        let flags = frame[29];
+        let compressed = flags & FLAG_COMPRESSED != 0;
+        let display = flags & FLAG_TRANSMIT_ONLY == 0;
+        let unicode_placeholder = flags & FLAG_UNICODE_PLACEHOLDER != 0;
         // Reuse the socket buffer as the pixel buffer: drop the header off the
         // front rather than allocating a new `Vec` for `frame[HEADER_LEN..]`.
         frame.drain(..HEADER_LEN);
@@ -858,14 +881,19 @@ impl Image {
             rows,
             format,
             compressed,
+            display,
+            unicode_placeholder,
             data: frame,
         })
     }
 }
 
 /// Byte length of the [`Image::encode_frame`] header: seven `u32` fields, then
-/// the format and compression bytes.
+/// the format and flags bytes.
 const HEADER_LEN: usize = 7 * 4 + 1 + 1;
+const FLAG_COMPRESSED: u8 = 1 << 0;
+const FLAG_TRANSMIT_ONLY: u8 = 1 << 1;
+const FLAG_UNICODE_PLACEHOLDER: u8 = 1 << 2;
 
 impl MediumTransfer {
     /// Resolve the referenced bytes into an [`Image`] by reading the file or
@@ -899,6 +927,8 @@ impl MediumTransfer {
             data,
             format: self.format,
             compressed: self.compressed,
+            display: self.display,
+            unicode_placeholder: self.unicode_placeholder,
         })
     }
 
@@ -1072,11 +1102,12 @@ fn shm_name_is_wellformed(name: &[u8]) -> bool {
 /// tty7 targets — most often `d=A` (delete everything) — actually uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDelete {
-    /// The `d=` selector byte (e.g. `A`/`a` = all, `i` = by id, `p` = by
-    /// placement). Uppercase variants also free the image data in kitty; the
-    /// client frees unconditionally, so case only affects which images match.
+    /// The `d=` selector byte (e.g. `A`/`a` = all, `i`/`I` = by id, `n`/`N` = by
+    /// number, `p`/`P` = by placement). Uppercase variants also free the stored
+    /// image data when no placements remain.
     pub target: u8,
     pub id: u32,
+    pub number: u32,
     pub placement: u32,
 }
 
@@ -1087,33 +1118,176 @@ impl ImageDelete {
             // which kitty spells `a` — normalize the unset case to it.
             target: if c.delete == 0 { b'a' } else { c.delete },
             id: c.id,
+            number: c.number,
             placement: c.placement,
         }
     }
 
-    /// A fixed 9-byte frame: the selector byte then id and placement (LE).
+    /// A fixed 13-byte frame: the selector byte then id, placement, and number (LE).
+    /// Placing `number` at bytes `9..13` preserves mixed-version wire compatibility
+    /// with the legacy 9-byte `[target, id, placement]` frame.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(9);
+        let mut out = Vec::with_capacity(13);
         out.push(self.target);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.placement.to_le_bytes());
+        out.extend_from_slice(&self.number.to_le_bytes());
         out
     }
 
+    /// Decode either the 13-byte frame (`[target, id, placement, number]`) or
+    /// the legacy 9-byte frame (`[target, id, placement]`, with `number = 0`).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 9 {
             return None;
         }
+        let number = if bytes.len() >= 13 {
+            u32::from_le_bytes(bytes[9..13].try_into().unwrap())
+        } else {
+            0
+        };
         Some(Self {
             target: bytes[0],
             id: u32::from_le_bytes(bytes[1..5].try_into().unwrap()),
+            number,
             placement: u32::from_le_bytes(bytes[5..9].try_into().unwrap()),
         })
     }
 }
 
-/// What a fed command turned into. Query/Delete carry no pixels; the caller
-/// writes the query reply back to the PTY and applies deletes to its store.
+/// A placement request distilled from an `a=p` command, forwarded out-of-band
+/// to the client's image store in stream order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePlacement {
+    pub id: u32,
+    pub number: u32,
+    pub placement: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub unicode_placeholder: bool,
+}
+
+impl ImagePlacement {
+    pub fn from_control(c: &Control) -> Self {
+        Self {
+            id: c.id,
+            number: c.number,
+            placement: c.placement,
+            cols: c.cols,
+            rows: c.rows,
+            unicode_placeholder: c.unicode_placeholder,
+        }
+    }
+
+    /// A fixed 21-byte frame: five `u32` fields (LE) plus the `U=1` flag byte.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(21);
+        out.extend_from_slice(&self.id.to_le_bytes());
+        out.extend_from_slice(&self.number.to_le_bytes());
+        out.extend_from_slice(&self.placement.to_le_bytes());
+        out.extend_from_slice(&self.cols.to_le_bytes());
+        out.extend_from_slice(&self.rows.to_le_bytes());
+        out.push(u8::from(self.unicode_placeholder));
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 21 {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        Some(Self {
+            id: u32_at(0),
+            number: u32_at(4),
+            placement: u32_at(8),
+            cols: u32_at(12),
+            rows: u32_at(16),
+            unicode_placeholder: bytes[20] != 0,
+        })
+    }
+}
+
+/// The Kitty graphics Unicode placeholder character (`U+10EEEE`).
+pub const PLACEHOLDER_CHAR: char = '\u{10EEEE}';
+
+/// The exact 297 Kitty graphics Unicode placeholder row/column diacritics, in
+/// strictly ascending Unicode scalar order (`0x0305` ..= `0x1D244`).
+#[rustfmt::skip]
+pub const PLACEHOLDER_DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}',
+    '\u{0346}', '\u{034A}', '\u{034B}', '\u{034C}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}',
+    '\u{035B}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}',
+    '\u{036A}', '\u{036B}', '\u{036C}', '\u{036D}', '\u{036E}', '\u{036F}', '\u{0483}', '\u{0484}',
+    '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}',
+    '\u{0598}', '\u{0599}', '\u{059C}', '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}',
+    '\u{05A8}', '\u{05A9}', '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}',
+    '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}', '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}',
+    '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}', '\u{06D7}', '\u{06D8}',
+    '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}', '\u{06E0}', '\u{06E1}', '\u{06E2}',
+    '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}', '\u{06EC}', '\u{0730}', '\u{0732}', '\u{0733}',
+    '\u{0735}', '\u{0736}', '\u{073A}', '\u{073D}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}',
+    '\u{0745}', '\u{0747}', '\u{0749}', '\u{074A}', '\u{07EB}', '\u{07EC}', '\u{07ED}', '\u{07EE}',
+    '\u{07EF}', '\u{07F0}', '\u{07F1}', '\u{07F3}', '\u{0816}', '\u{0817}', '\u{0818}', '\u{0819}',
+    '\u{081B}', '\u{081C}', '\u{081D}', '\u{081E}', '\u{081F}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082A}', '\u{082B}', '\u{082C}',
+    '\u{082D}', '\u{0951}', '\u{0953}', '\u{0954}', '\u{0F82}', '\u{0F83}', '\u{0F86}', '\u{0F87}',
+    '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}', '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}',
+    '\u{1A77}', '\u{1A78}', '\u{1A79}', '\u{1A7A}', '\u{1A7B}', '\u{1A7C}', '\u{1B6B}', '\u{1B6D}',
+    '\u{1B6E}', '\u{1B6F}', '\u{1B70}', '\u{1B71}', '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}',
+    '\u{1CD2}', '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}',
+    '\u{1DC5}', '\u{1DC6}', '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}', '\u{1DD1}',
+    '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}', '\u{1DD6}', '\u{1DD7}', '\u{1DD8}', '\u{1DD9}',
+    '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}', '\u{1DDF}', '\u{1DE0}', '\u{1DE1}',
+    '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}', '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}',
+    '\u{20D4}', '\u{20D5}', '\u{20D6}', '\u{20D7}', '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}',
+    '\u{20E9}', '\u{20F0}', '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}',
+    '\u{2DE3}', '\u{2DE4}', '\u{2DE5}', '\u{2DE6}', '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}',
+    '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}', '\u{2DEF}', '\u{2DF0}', '\u{2DF1}', '\u{2DF2}',
+    '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}', '\u{2DF9}', '\u{2DFA}',
+    '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}', '\u{A66F}', '\u{A67C}', '\u{A67D}',
+    '\u{A6F0}', '\u{A6F1}', '\u{A8E0}', '\u{A8E1}', '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}',
+    '\u{A8E6}', '\u{A8E7}', '\u{A8E8}', '\u{A8E9}', '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}',
+    '\u{A8EE}', '\u{A8EF}', '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}', '\u{AAB3}', '\u{AAB7}',
+    '\u{AAB8}', '\u{AABE}', '\u{AABF}', '\u{AAC1}', '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}',
+    '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}',
+    '\u{1D187}', '\u{1D188}', '\u{1D189}', '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}',
+    '\u{1D242}', '\u{1D243}', '\u{1D244}',
+];
+
+/// Map a Kitty placeholder diacritic back to its 0-based index (`0..297`).
+pub fn placeholder_diacritic_index(c: char) -> Option<u16> {
+    PLACEHOLDER_DIACRITICS
+        .binary_search(&c)
+        .ok()
+        .map(|idx| idx as u16)
+}
+
+/// Remove `U+10EEEE` Unicode placeholder characters and any immediately
+/// following Kitty placeholder diacritics from `text`, leaving ordinary text
+/// and combining marks intact.
+pub fn strip_unicode_placeholders(text: &str) -> String {
+    if !text.contains(PLACEHOLDER_CHAR) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut after_placeholder = false;
+    for c in text.chars() {
+        if c == PLACEHOLDER_CHAR {
+            after_placeholder = true;
+            continue;
+        }
+        if after_placeholder && placeholder_diacritic_index(c).is_some() {
+            continue;
+        }
+        after_placeholder = false;
+        out.push(c);
+    }
+    out
+}
+
+/// What a fed command turned into. Query/Place/Delete carry no pixels; the
+/// caller writes the query reply back to the PTY and applies placements/deletes
+/// to its store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// An `a=q` probe. `reply` is the bytes to write to the PTY; `honored` says
@@ -1128,6 +1302,8 @@ pub enum Event {
     /// / read and unlink. This is the zero-copy, zero-inflate path a sender like
     /// `terminal-browser` prefers; see [`MediumTransfer`].
     ImageFromMedium(MediumTransfer),
+    /// An `a=p` placement request for a previously transmitted image.
+    Place(ImagePlacement),
     /// An `a=d` delete request.
     Delete(Control),
 }
@@ -1155,6 +1331,10 @@ pub struct MediumTransfer {
     /// Whether the referenced bytes are zlib-compressed (`o=z`). A sender that
     /// picks shm/file for speed sends raw pixels, but honor the flag regardless.
     pub compressed: bool,
+    /// `true` for `a=T` (transmit and display); `false` for `a=t` (transmit only).
+    pub display: bool,
+    /// `U=1` — virtual placement rendered via `U+10EEEE` Unicode placeholders.
+    pub unicode_placeholder: bool,
 }
 
 /// State for reassembling a chunked (`m=1`) direct transmission. Kitty
@@ -1225,14 +1405,12 @@ impl GraphicsParser {
             Action::Query => self.query_reply(&control),
             Action::Delete => Some(Event::Delete(control)),
             Action::TransmitAndDisplay | Action::Transmit => self.accept_chunk(control, data),
-            // `a=p` places an image transmitted by an *earlier* command, which
-            // needs the stored-image table this parser deliberately doesn't
-            // keep. Routing it through `accept_chunk` would emit an `Image` with
-            // an empty payload — a frame the client can only throw away — so
-            // drop it here instead. Senders that split transmit from placement
-            // get nothing; `a=T` (the shape every sender tty7 targets uses)
-            // is unaffected.
-            Action::Display => None,
+            Action::Display => {
+                if control.id == 0 && control.number == 0 {
+                    return None;
+                }
+                Some(Event::Place(ImagePlacement::from_control(&control)))
+            }
             // An action we don't handle, with nothing in flight: drop it.
             Action::Other => None,
         }
@@ -1267,6 +1445,12 @@ impl GraphicsParser {
     }
 
     fn finalize(&self, control: Control, base64: &[u8]) -> Option<Event> {
+        let display = control.action == Action::TransmitAndDisplay;
+        // A transmit-only (`a=t`) image with neither `i=` nor `I=` cannot be
+        // referenced by a subsequent `a=p` or placeholder, so drop it early.
+        if !display && control.id == 0 && control.number == 0 {
+            return None;
+        }
         // Base64-decode the payload once. For direct transmission this *is* the
         // (still-compressed) pixels; for file/shm it's the path/object name.
         let data = BASE64.decode(base64).ok()?;
@@ -1295,6 +1479,8 @@ impl GraphicsParser {
                 rows: control.rows,
                 format: control.format,
                 compressed: control.compressed,
+                display,
+                unicode_placeholder: control.unicode_placeholder,
             }));
         }
 
@@ -1311,6 +1497,8 @@ impl GraphicsParser {
             data,
             format: control.format,
             compressed: control.compressed,
+            display,
+            unicode_placeholder: control.unicode_placeholder,
         }))
     }
 
@@ -1661,6 +1849,8 @@ mod tests {
             rows: 0,
             format: WireFormat::Rgba,
             compressed: false,
+            display: true,
+            unicode_placeholder: false,
         };
         let img = t.resolve().expect("resolve temp file");
         assert_eq!(img.data, rgba);
@@ -1685,6 +1875,8 @@ mod tests {
             rows: 0,
             format: WireFormat::Rgba,
             compressed: false,
+            display: true,
+            unicode_placeholder: false,
         }
     }
 
@@ -1784,6 +1976,8 @@ mod tests {
             data: miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; MAX_IMAGE_BYTES + 1], 6),
             format: WireFormat::Rgba,
             compressed: true,
+            display: true,
+            unicode_placeholder: false,
         };
         assert!(
             img.decoded_len().unwrap() > MAX_IMAGE_BYTES,
@@ -1858,12 +2052,21 @@ mod tests {
     }
 
     #[test]
-    fn a_place_only_command_emits_nothing_rather_than_an_empty_image() {
-        // `a=p` places an image transmitted earlier, which needs a stored-image
-        // table this parser doesn't keep. It used to fall through the chunk
-        // accumulator and emit an `Image` with no payload.
+    fn a_place_only_command_emits_image_placement_when_addressed() {
         let mut p = GraphicsParser::new_local(true);
-        assert_eq!(p.feed(b"Ga=p,i=42,p=1;"), None);
+        assert_eq!(
+            p.feed(b"Ga=p,i=42,p=1,c=10,r=5,U=1;"),
+            Some(Event::Place(ImagePlacement {
+                id: 42,
+                number: 0,
+                placement: 1,
+                cols: 10,
+                rows: 5,
+                unicode_placeholder: true,
+            }))
+        );
+        // Without `i=` or `I=`, a bare `a=p` has nothing to target and is dropped.
+        assert_eq!(p.feed(b"Ga=p,p=1;"), None);
     }
 
     #[test]
@@ -1958,10 +2161,28 @@ mod tests {
         // A bare `a=d` (no selector) means "all visible placements" (`a`).
         let bare = ImageDelete::from_control(&Control::parse(b"Ga=d").unwrap());
         assert_eq!(bare.target, b'a');
-        // A scoped delete keeps its selector and id.
-        let scoped = ImageDelete::from_control(&Control::parse(b"Ga=d,d=i,i=5").unwrap());
-        assert_eq!((scoped.target, scoped.id), (b'i', 5));
-        assert_eq!(ImageDelete::decode(&scoped.encode()), Some(scoped));
+        assert_eq!((bare.id, bare.number, bare.placement), (0, 0, 0));
+        // A scoped delete keeps its selector, id, number, and placement.
+        let scoped = ImageDelete::from_control(&Control::parse(b"Ga=d,d=N,i=5,I=9,p=3").unwrap());
+        assert_eq!(
+            (scoped.target, scoped.id, scoped.number, scoped.placement),
+            (b'N', 5, 9, 3)
+        );
+        let encoded = scoped.encode();
+        assert_eq!(encoded.len(), 13);
+        assert_eq!(ImageDelete::decode(&encoded), Some(scoped));
+        // Legacy 9-byte wire frame (`[target, id, placement]`) from an older
+        // `tty7-server` decodes cleanly with `number = 0`.
+        assert_eq!(
+            ImageDelete::decode(&encoded[..9]),
+            Some(ImageDelete {
+                target: b'N',
+                id: 5,
+                number: 0,
+                placement: 3,
+            })
+        );
+        assert_eq!(ImageDelete::decode(&encoded[..8]), None); // too short
         assert_eq!(ImageDelete::decode(&[b'a', 0, 0]), None); // too short
     }
 
@@ -1978,6 +2199,8 @@ mod tests {
             data: vec![1, 2, 3, 4, 5, 6, 7],
             format: WireFormat::Rgba,
             compressed: true,
+            display: true,
+            unicode_placeholder: false,
         };
         let frame = img.encode_frame();
         // Header + payload, payload byte-identical (no base64 inflation).
@@ -2002,8 +2225,11 @@ mod tests {
             data: vec![9, 8, 7, 6, 5, 4, 3, 2, 1],
             format: WireFormat::Rgb,
             compressed: true,
+            display: false,
+            unicode_placeholder: true,
         };
         let frame = img.encode_frame();
+        assert_eq!(Image::decode_frame(&frame), Some(img.clone()));
         assert_eq!(Image::decode_frame_owned(frame.clone()), Some(img));
         // Same rejection of a short buffer, no panic on the in-place drain.
         assert_eq!(
@@ -2028,6 +2254,8 @@ mod tests {
             data: pixels.clone(),
             format: WireFormat::Rgba,
             compressed: false,
+            display: true,
+            unicode_placeholder: false,
         };
         let borrowed = img.to_rgba8().unwrap();
         assert_eq!(borrowed, pixels);
@@ -2054,6 +2282,8 @@ mod tests {
             data: vec![0x10, 0x20, 0x30],
             format: WireFormat::Rgb,
             compressed: false,
+            display: true,
+            unicode_placeholder: false,
         };
         assert_eq!(rgb.take_rgba8().unwrap(), [0x10, 0x20, 0x30, 0xff]);
 
@@ -2071,6 +2301,8 @@ mod tests {
             data: z,
             format: WireFormat::Rgba,
             compressed: true,
+            display: true,
+            unicode_placeholder: false,
         };
         assert_eq!(
             img.take_rgba8(),
@@ -2099,6 +2331,8 @@ mod tests {
             data: z,
             format: WireFormat::Rgba,
             compressed: true,
+            display: true,
+            unicode_placeholder: false,
         };
         assert_eq!(img.to_rgba8(), None, "an over-budget inflate is dropped");
 
@@ -2107,5 +2341,155 @@ mod tests {
         let z = miniz_oxide::deflate::compress_to_vec_zlib(&pixels, 9);
         let ok = Image { data: z, ..img };
         assert_eq!(ok.to_rgba8().as_deref(), Some(&pixels[..]));
+    }
+
+    #[test]
+    fn transmit_only_and_transmit_display_set_display_flag() {
+        let pixel = [0xffu8, 0x00, 0x00, 0xff];
+        let b64 = BASE64.encode(pixel);
+        let mut p = GraphicsParser::new();
+
+        // Explicit `a=t` and omitted `a=` both produce `display = false`.
+        for cmd in [
+            format!("Ga=t,f=32,t=d,s=1,v=1,i=7;{b64}"),
+            format!("Gf=32,t=d,s=1,v=1,i=7;{b64}"),
+        ] {
+            match p.feed(cmd.as_bytes()).unwrap() {
+                Event::Image(img) => {
+                    assert_eq!(img.id, 7);
+                    assert!(!img.display);
+                    assert!(!img.unicode_placeholder);
+                    let decoded = Image::decode_frame_owned(img.encode_frame()).unwrap();
+                    assert_eq!(decoded, img);
+                }
+                other => panic!("expected transmit-only image, got {other:?}"),
+            }
+        }
+
+        // Anonymous `a=t` (no `i=` or `I=`) is dropped.
+        assert_eq!(
+            p.feed(format!("Ga=t,f=32,t=d,s=1,v=1;{b64}").as_bytes()),
+            None
+        );
+
+        // `a=T` sets `display = true`, and `U=1` propagates through the frame header.
+        let cmd = format!("Ga=T,U=1,f=32,t=d,s=1,v=1,i=8,p=2,c=10,r=5;{b64}");
+        match p.feed(cmd.as_bytes()).unwrap() {
+            Event::Image(img) => {
+                assert_eq!(img.id, 8);
+                assert_eq!(img.placement, 2);
+                assert!(img.display);
+                assert!(img.unicode_placeholder);
+                let decoded = Image::decode_frame_owned(img.encode_frame()).unwrap();
+                assert_eq!(decoded, img);
+            }
+            other => panic!("expected transmit-and-display image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_placement_roundtrips_direct_and_virtual() {
+        for cmd in [
+            &b"Ga=p,i=11,p=3,c=20,r=10"[..],
+            &b"Ga=p,U=1,i=12,I=4,p=5,c=30,r=15"[..],
+        ] {
+            let ctrl = Control::parse(cmd).unwrap();
+            let place = ImagePlacement::from_control(&ctrl);
+            let encoded = place.encode();
+            assert_eq!(ImagePlacement::decode(&encoded), Some(place));
+            assert_eq!(ImagePlacement::decode(&encoded[..encoded.len() - 1]), None);
+        }
+    }
+
+    #[test]
+    fn placeholder_diacritics_table_is_sorted_and_complete() {
+        assert_eq!(PLACEHOLDER_DIACRITICS.len(), 297);
+        for pair in PLACEHOLDER_DIACRITICS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "diacritics must be strictly sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(PLACEHOLDER_DIACRITICS[0], '\u{0305}');
+        assert_eq!(PLACEHOLDER_DIACRITICS[296], '\u{1D244}');
+        for (i, &c) in PLACEHOLDER_DIACRITICS.iter().enumerate() {
+            assert_eq!(placeholder_diacritic_index(c), Some(i as u16));
+        }
+        // Combining acute accent (U+0301) is NOT a Kitty placeholder diacritic.
+        assert_eq!(placeholder_diacritic_index('\u{0301}'), None);
+        assert_eq!(placeholder_diacritic_index('a'), None);
+    }
+
+    #[test]
+    fn strip_unicode_placeholders_preserves_normal_text_and_combining_marks() {
+        // Plain text and ordinary combining marks (even U+0305 when not after U+10EEEE) stay.
+        let normal = "hello e\u{0301} x\u{0305} 中文";
+        assert_eq!(strip_unicode_placeholders(normal), normal);
+
+        // Placeholder cells (1, 2, or 3 diacritics, or bare continuation) are stripped cleanly.
+        let with_ph = format!(
+            "before {p}{r0}{c0}{p}{r0}{c1}{msb}{p} after e\u{0301}",
+            p = PLACEHOLDER_CHAR,
+            r0 = PLACEHOLDER_DIACRITICS[0],
+            c0 = PLACEHOLDER_DIACRITICS[1],
+            c1 = PLACEHOLDER_DIACRITICS[2],
+            msb = PLACEHOLDER_DIACRITICS[3],
+        );
+        assert_eq!(
+            strip_unicode_placeholders(&with_ph),
+            "before  after e\u{0301}"
+        );
+
+        // Emoji with VS16 and ZWJ sequences plus normal combining marks stay intact.
+        let emoji = format!(
+            "A⚠️👨‍👩‍👧‍👦{p}{r0}{c0}e\u{0301}B",
+            p = PLACEHOLDER_CHAR,
+            r0 = PLACEHOLDER_DIACRITICS[0],
+            c0 = PLACEHOLDER_DIACRITICS[1],
+        );
+        assert_eq!(strip_unicode_placeholders(&emoji), "A⚠️👨‍👩‍👧‍👦e\u{0301}B");
+    }
+
+    #[test]
+    fn chunked_transmit_only_and_virtual_display_preserve_first_chunk_flags() {
+        let rgba = [0x11u8, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff];
+        let b64 = BASE64.encode(rgba);
+        let mid = b64.len() / 2;
+
+        // Chunked `a=t` (transmit only) keeps `display = false` across m=1 -> m=0.
+        let mut p = GraphicsParser::new();
+        let c1 = format!("Ga=t,f=32,t=d,s=2,v=1,i=15,m=1;{}", &b64[..mid]);
+        let c2 = format!("Gm=0;{}", &b64[mid..]);
+        assert_eq!(p.feed(c1.as_bytes()), None);
+        match p.feed(c2.as_bytes()).unwrap() {
+            Event::Image(img) => {
+                assert_eq!(img.id, 15);
+                assert!(!img.display);
+                assert!(!img.unicode_placeholder);
+                assert_eq!(img.data, rgba);
+            }
+            other => panic!("expected transmit-only image, got {other:?}"),
+        }
+
+        // Chunked `a=T,U=1` keeps `display = true` and `unicode_placeholder = true`.
+        let c1 = format!(
+            "Ga=T,U=1,f=32,t=d,s=2,v=1,i=16,p=4,c=8,r=4,m=1;{}",
+            &b64[..mid]
+        );
+        let c2 = format!("Gm=0;{}", &b64[mid..]);
+        assert_eq!(p.feed(c1.as_bytes()), None);
+        match p.feed(c2.as_bytes()).unwrap() {
+            Event::Image(img) => {
+                assert_eq!(img.id, 16);
+                assert_eq!(img.placement, 4);
+                assert_eq!((img.cols, img.rows), (8, 4));
+                assert!(img.display);
+                assert!(img.unicode_placeholder);
+                assert_eq!(img.data, rgba);
+            }
+            other => panic!("expected virtual display image, got {other:?}"),
+        }
     }
 }

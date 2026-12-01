@@ -20,7 +20,8 @@ struct Row {
 /// The selection's text with app-wrapped rows joined. Any doubt (block
 /// selection, a row count that doesn't line up) copies raw.
 pub(super) fn joined<T>(term: &Term<T>) -> Option<String> {
-    let raw = term.selection_to_string()?;
+    let raw =
+        tty7_core::core::kitty_graphics::strip_unicode_placeholders(&term.selection_to_string()?);
     let Some(range) = term.selection.as_ref().and_then(|s| s.to_range(term)) else {
         return Some(raw);
     };
@@ -64,13 +65,17 @@ fn grid_rows<T>(term: &Term<T>, first: Line, last: Line) -> Vec<Row> {
                 .rev()
                 .find(|&c| {
                     let cell = &grid_row[Column(c)];
-                    cell.c != ' ' && !cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                    cell.c != ' '
+                        && cell.c != tty7_core::core::kitty_graphics::PLACEHOLDER_CHAR
+                        && !cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
                 })
                 .map_or(0, |c| {
                     c + 1 + grid_row[Column(c)].flags.contains(Flags::WIDE_CHAR) as usize
                 });
             rows.push(Row {
-                text: std::mem::take(&mut text).trim_end_matches('\n').to_string(),
+                text: tty7_core::core::kitty_graphics::strip_unicode_placeholders(
+                    std::mem::take(&mut text).trim_end_matches('\n'),
+                ),
                 end,
             });
         }
@@ -493,5 +498,31 @@ mod tests {
     fn the_status_bar_never_joins() {
         let rows = "  #14 #15 #16 #17 #18 #19 #20 #21 #24 #25 #27 #28 #29 #30 #31 #32 #33 #34 #35 #36 #37 #38 #39 #40 #41 #42 …\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 19 agents";
         assert_eq!(unwrap(rows, 111), rows);
+    }
+
+    #[test]
+    fn selection_strips_kitty_unicode_placeholders() {
+        use tty7_core::core::kitty_graphics::{PLACEHOLDER_CHAR, PLACEHOLDER_DIACRITICS};
+
+        let input = format!(
+            "hello {p}{r0}{c0}{p}{r0}{c1} world",
+            p = PLACEHOLDER_CHAR,
+            r0 = PLACEHOLDER_DIACRITICS[0],
+            c0 = PLACEHOLDER_DIACRITICS[0],
+            c1 = PLACEHOLDER_DIACRITICS[1],
+        );
+        let mut t1 = term(40, 2, &input);
+        select(&mut t1, SelectionType::Simple, (0, 0), (0, 39));
+        assert_eq!(joined(&t1).unwrap(), "hello  world");
+
+        // A short line padded to the right edge with placeholder cells must not
+        // appear full-width to `grid_rows` and falsely join with the next line.
+        let padded = format!(
+            "short{}\r\nnext",
+            format!("{}{}", PLACEHOLDER_CHAR, PLACEHOLDER_DIACRITICS[0]).repeat(35)
+        );
+        let mut t2 = term(40, 3, &padded);
+        select(&mut t2, SelectionType::Simple, (0, 0), (1, 39));
+        assert_eq!(joined(&t2).unwrap(), "short\nnext");
     }
 }
