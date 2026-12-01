@@ -2749,14 +2749,14 @@ impl Element for TerminalElement {
         // map that back to a screen row with the snapshot's scroll state and
         // drop anything scrolled out of the viewport.
         let image_store = self.view.read(cx).terminal.images();
-        // Take the retired list *before* the snapshot. The decode worker runs on
-        // its own thread and can retire a frame between the two calls; taking
-        // retired second would hand us a list containing an image the snapshot
-        // still says to paint, and `sprite_atlas.remove` takes effect
-        // immediately — so the frame would paint and then vanish. In this order
-        // the worst case is evicting one paint late, which is invisible.
-        let retired_images = image_store.take_retired();
-        let images = image_store.snapshot();
+        // Drain the retired list *before* claiming/painting any live image. The
+        // decode worker runs on its own thread and can retire a frame between
+        // calls; taking retired after a snapshot would hand us an image this
+        // frame still paints, and `sprite_atlas.remove` takes effect
+        // immediately — so the frame would paint and then vanish. Doing both in
+        // one lock also avoids cloning the cached `stored` / `virtual_placements`
+        // maps on every frame when no placeholder runs are visible.
+        let (retired_images, placed_images) = image_store.take_paint_state();
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_backgrounds(window, &geom, &buf);
@@ -2839,7 +2839,7 @@ impl Element for TerminalElement {
             };
             let round_w = (geom.cell_width.as_f32() * scale).round().max(1.);
             let round_h = (geom.line_height.as_f32() * scale).round().max(1.);
-            for img in &images.placed {
+            for img in &placed_images {
                 let span_cols = if img.cols > 0 {
                     img.cols as f32
                 } else {
@@ -2872,39 +2872,31 @@ impl Element for TerminalElement {
             // the run's visible cell rectangle so partial scrolling and
             // occluding TUI popups clip cleanly.
             for run in &snap.placeholder_runs {
-                let Some(stored) = images.stored(run.image_id) else {
-                    continue;
-                };
-                let Some(vp) = images.virtual_placement(run.image_id, run.placement_id) else {
-                    continue;
-                };
-                let Some((image_bounds, clip_bounds)) = placeholder_image_layout(
-                    run,
-                    stored.width_px,
-                    stored.height_px,
-                    (vp.cols, vp.rows),
-                    &geom,
-                    round_w,
-                    round_h,
-                    bounds,
+                let Some((data, (image_bounds, clip_bounds))) = image_store.claim_placeholder_if(
+                    run.image_id,
+                    run.placement_id,
+                    |stored, vp| {
+                        placeholder_image_layout(
+                            run,
+                            stored.width_px,
+                            stored.height_px,
+                            (vp.cols, vp.rows),
+                            &geom,
+                            round_w,
+                            round_h,
+                            bounds,
+                        )
+                    },
                 ) else {
                     continue;
                 };
-                if !image_store.claim_stored_for_paint(stored) {
-                    continue;
-                }
                 window.with_content_mask(
                     Some(ContentMask {
                         bounds: clip_bounds,
                     }),
                     |window| {
-                        let _ = window.paint_image(
-                            image_bounds,
-                            Corners::default(),
-                            stored.data.clone(),
-                            0,
-                            false,
-                        );
+                        let _ =
+                            window.paint_image(image_bounds, Corners::default(), data, 0, false);
                     },
                 );
             }
