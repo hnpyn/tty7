@@ -2962,7 +2962,7 @@ impl DaemonPane {
         agent_state_snapshot(&self.state.lock().unwrap())
     }
 
-    /// See [`expire_stale_agent`].
+    /// See `expire_stale_agent`.
     pub fn expire_stale_agent(&self) {
         expire_stale_agent(&mut self.state.lock().unwrap(), std::time::Instant::now());
     }
@@ -3079,7 +3079,7 @@ impl DaemonPane {
         }
     }
 
-    /// The controller's resize; see [`controller_resize`] for what a lease
+    /// The controller's resize; see `controller_resize` for what a lease
     /// makes of it.
     pub fn resize(&self, size: WinSize) {
         if let Some(size) = controller_resize(&mut self.state.lock().unwrap(), size) {
@@ -7194,9 +7194,55 @@ mod tests {
 
     #[test]
     fn a_detached_xtversion_query_reports_tty7_version() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(sink.clone()));
+        let mut st = test_state(true);
         let expected = format!("\x1bP>|tty7 {}\x1b\\", env!("CARGO_PKG_VERSION"));
-        assert_eq!(detached_reply(Query::XtVersion, false), expected.as_bytes());
-        assert_eq!(detached_reply(Query::XtVersion, true), expected.as_bytes());
+        let read = |st: &mut PaneState, bytes: &[u8]| {
+            record_output(st, bytes);
+            answer_queries(&writer, &detached_queries(st));
+            std::mem::take(&mut *sink.0.lock().unwrap())
+        };
+
+        assert_eq!(
+            read(&mut st, b"\x1b[>q\x1b[>0q"),
+            [expected.as_bytes(), expected.as_bytes()].concat()
+        );
+        assert!(read(&mut st, b"\x1b[>").is_empty());
+        assert_eq!(
+            read(&mut st, b"q"),
+            expected.as_bytes(),
+            "split across reads, answered once"
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        st.subscriber = Some(tx);
+        assert!(
+            read(&mut st, b"\x1b[>q").is_empty(),
+            "attached pane leaves XTVERSION to the client"
+        );
+        assert!(read(&mut st, b"\x1b[>").is_empty());
+        st.subscriber = None;
+        assert_eq!(
+            read(&mut st, b"q"),
+            expected.as_bytes(),
+            "split across a detach, answered once"
+        );
+        assert!(
+            st.ring.modes().take_queries().is_empty(),
+            "a handoff refolding the ring does not ask again"
+        );
     }
 
     #[test]
@@ -9049,6 +9095,7 @@ mod tests {
         assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"mid"));
         match sub_rx.try_recv() {
             Ok(DaemonMsg::PlaceImage(sel)) => {
+                assert_eq!(gated_len(&DaemonMsg::PlaceImage(sel.clone())), sel.len());
                 let p = ImagePlacement::decode(&sel).expect("decodable placement");
                 assert_eq!(
                     p,
@@ -9065,6 +9112,9 @@ mod tests {
             other => panic!("expected PlaceImage, got {other:?}"),
         }
         assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"post"));
+        assert_eq!(sub_rx.try_recv(), Ok(DaemonMsg::Exited { code: None }));
+        assert!(sub_rx.try_recv().is_err(), "no trailing frames");
+        assert_eq!(state.lock().unwrap().ring.flatten(), b"premidpost");
     }
 
     #[test]

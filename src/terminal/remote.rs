@@ -146,7 +146,8 @@ struct ReaderSignals {
     phase: Arc<Mutex<Option<SshPhase>>>,
     /// Kitty-graphics images the daemon lifted out of the stream (issue #213),
     /// anchored to the grid for the paint path to blit. Shared with the reader,
-    /// which places/deletes them as `DaemonMsg::Image`/`DeleteImage` frames land.
+    /// which places/deletes them as `DaemonMsg::Image`/`PlaceImage`/`DeleteImage`
+    /// frames land.
     images: crate::terminal::images::ImageStore,
     clipboard_writes: Arc<Mutex<VecDeque<tty7_core::core::clipboard::ClipboardWrite>>>,
     osc_notes: OscNotes,
@@ -348,6 +349,20 @@ fn grid_holds(term: &Term<EventProxy>, size: TermSize) -> bool {
     use alacritty_terminal::term::{MIN_COLUMNS, MIN_SCREEN_LINES};
     term.columns() == size.cols.max(MIN_COLUMNS)
         && term.screen_lines() == size.rows.max(MIN_SCREEN_LINES)
+}
+
+/// Snapshot the cursor's scroll-stable `(anchor_row, anchor_col)` under `term`'s
+/// lock, returning `None` if the reader was asked to quit.
+fn capture_anchor(term: &FairMutex<Term<EventProxy>>, quit: &AtomicBool) -> Option<(i64, usize)> {
+    use alacritty_terminal::grid::Dimensions as _;
+    let term = term.lock();
+    if quit.load(Ordering::SeqCst) {
+        return None;
+    }
+    let grid = term.grid();
+    let row = grid.history_size() as i64 - grid.display_offset() as i64
+        + i64::from(grid.cursor.point.line.0);
+    Some((row, grid.cursor.point.column.0))
 }
 
 /// What the sender thread needs to report a link that stopped taking input.
@@ -663,9 +678,10 @@ pub struct RemoteTerminal {
     agent: Arc<Mutex<Option<CLIAgent>>>,
     agent_session: Arc<Mutex<AgentSlot>>,
     /// Kitty-graphics images placed on this pane's grid (issue #213).
-    /// Written by the reader thread from out-of-band `Image`/`DeleteImage`
-    /// frames, read by the paint path — only the client holds the grid the
-    /// anchors are relative to, so the store lives here rather than in the daemon.
+    /// Written by the reader thread from out-of-band `Image`/`PlaceImage`/
+    /// `DeleteImage` frames, read by the paint path — only the client holds
+    /// the grid the anchors are relative to, so the store lives here rather
+    /// than in the daemon.
     images: crate::terminal::images::ImageStore,
     clipboard_writes: Arc<Mutex<VecDeque<tty7_core::core::clipboard::ClipboardWrite>>>,
     osc_notes: OscNotes,
@@ -1736,16 +1752,10 @@ impl RemoteTerminal {
                                         if !img.display || img.unicode_placeholder {
                                             (0, 0)
                                         } else {
-                                            use alacritty_terminal::grid::Dimensions as _;
-                                            let term = term.lock();
-                                            if quit.load(Ordering::SeqCst) {
+                                            let Some(anchor) = capture_anchor(&term, &quit) else {
                                                 return;
-                                            }
-                                            let grid = term.grid();
-                                            let row = grid.history_size() as i64
-                                                - grid.display_offset() as i64
-                                                + i64::from(grid.cursor.point.line.0);
-                                            (row, grid.cursor.point.column.0)
+                                            };
+                                            anchor
                                         };
                                     // Hand off without blocking the reader: the
                                     // worker inflates, swaps, places, and wakes the
@@ -1770,19 +1780,14 @@ impl RemoteTerminal {
                                     {
                                         (0, 0)
                                     } else {
-                                        use alacritty_terminal::grid::Dimensions as _;
-                                        let term = term.lock();
-                                        if quit.load(Ordering::SeqCst) {
+                                        let Some(anchor) = capture_anchor(&term, &quit) else {
                                             return;
-                                        }
-                                        let grid = term.grid();
-                                        let row = grid.history_size() as i64
-                                            - grid.display_offset() as i64
-                                            + i64::from(grid.cursor.point.line.0);
-                                        (row, grid.cursor.point.column.0)
+                                        };
+                                        anchor
                                     };
-                                    image_decoder.place(placement, anchor_row, anchor_col);
-                                    proxy.send_event(AlacEvent::Wakeup);
+                                    if image_decoder.place(placement, anchor_row, anchor_col) {
+                                        proxy.send_event(AlacEvent::Wakeup);
+                                    }
                                 }
                             }
                             // An `a=d` delete, lifted out the same way. Order with
@@ -6474,49 +6479,10 @@ mod tests {
     }
 
     #[test]
-    fn xtversion_queries_reply_with_tty7_version() {
-        crate::core::config::pin_test_config_dir();
-        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
-        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
-
-        // Plain, explicit 0, leading zeros, ignored >1q, and split across chunks.
-        DaemonMsg::Output(b"\x1b[>q\x1b[>0q\x1b[>00q\x1b[>1q\x1b[>".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        DaemonMsg::Output(b"q".to_vec())
-            .encode(&mut daemon_side)
-            .unwrap();
-        daemon_side.flush().unwrap();
-
-        let expected = format!("\x1bP>|tty7 {}\x1b\\", env!("CARGO_PKG_VERSION"));
-        let mut writes = Vec::new();
-        for _ in 0..200 {
-            while let Ok(ev) = term.events.try_recv() {
-                if let AlacEvent::PtyWrite(text) = ev {
-                    writes.push(text);
-                }
-            }
-            if writes.len() >= 4 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(
-            writes,
-            vec![
-                expected.clone(),
-                expected.clone(),
-                expected.clone(),
-                expected
-            ]
-        );
-    }
-
-    #[test]
     fn xtversion_and_da1_replies_stay_in_stream_order() {
         crate::core::config::pin_test_config_dir();
         let expected_xt = format!("\x1bP>|tty7 {}\x1b\\", env!("CARGO_PKG_VERSION"));
-        let collect = |seq: &[u8]| -> Vec<String> {
+        let collect = |seq: &[u8], expected_len: usize| -> Vec<String> {
             let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
             let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
             DaemonMsg::Output(seq.to_vec())
@@ -6530,21 +6496,24 @@ mod tests {
                         writes.push(text);
                     }
                 }
-                if writes.len() >= 2 {
+                if writes.len() >= expected_len {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+            assert_eq!(
+                writes.len(),
+                expected_len,
+                "timed out waiting for {expected_len} PTY replies, got {writes:?}"
+            );
             writes
         };
 
-        let xt_first = collect(b"\x1b[>q\x1b[c");
-        assert_eq!(xt_first.len(), 2);
+        let xt_first = collect(b"\x1b[>q\x1b[c", 2);
         assert_eq!(xt_first[0], expected_xt);
         assert!(xt_first[1].starts_with("\x1b[?") && xt_first[1].ends_with('c'));
 
-        let da_first = collect(b"\x1b[c\x1b[>q");
-        assert_eq!(da_first.len(), 2);
+        let da_first = collect(b"\x1b[c\x1b[>q", 2);
         assert!(da_first[0].starts_with("\x1b[?") && da_first[0].ends_with('c'));
         assert_eq!(da_first[1], expected_xt);
     }

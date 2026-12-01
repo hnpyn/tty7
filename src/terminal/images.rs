@@ -6,8 +6,8 @@
 //! see [`tty7_core::core::kitty_graphics`]). This module is the client end: it
 //! decodes each frame into a GPUI [`RenderImage`], caches transmitted images by
 //! id for reuse by `a=p` and `U=1` Unicode placeholders, tracks direct and
-//! virtual placements, and hands a lightweight snapshot to the paint path so
-//! the element can blit them over the character grid.
+//! virtual placements, and exposes paint state plus on-demand placeholder
+//! lookups so the element can blit them over the character grid.
 //!
 //! # Why anchor by absolute row
 //!
@@ -85,50 +85,47 @@ pub struct PlacedImage {
     /// Set immediately before the paint path hands this frame to GPUI. Frames
     /// replaced before their first paint have no atlas allocation to evict and
     /// can release their pixel buffer immediately. Shared with the owning
-    /// [`StoredImage`] when both exist so retirement tracks atlas residency
-    /// across all live references.
+    /// cached image when both exist so retirement tracks atlas residency across
+    /// all live references.
     pub painted: Arc<AtomicBool>,
+}
+
+/// Pixel and requested cell-span dimensions of a resolved virtual placement,
+/// passed to [`ImageStore::claim_placeholder_if`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceholderDims {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub cols: u32,
+    pub rows: u32,
 }
 
 /// A decoded image retained in the pane's cache for reuse by `a=p` or `U=1`
 /// Unicode placeholders.
 #[derive(Clone)]
-pub struct StoredImage {
-    pub id: u32,
-    pub number: u32,
-    pub data: Arc<RenderImage>,
-    pub width_px: u32,
-    pub height_px: u32,
-    pub byte_size: usize,
-    pub painted: Arc<AtomicBool>,
+struct StoredImage {
+    id: u32,
+    number: u32,
+    data: Arc<RenderImage>,
+    width_px: u32,
+    height_px: u32,
+    byte_size: usize,
+    painted: Arc<AtomicBool>,
     /// Monotonic counter set on upload only, for resolving `I=` (image number)
     /// to the most recently uploaded image per the Kitty spec.
-    pub created_seq: u64,
+    created_seq: u64,
     /// Monotonic counter bumped on upload and placement, for LRU eviction.
-    pub last_used: u64,
+    last_used: u64,
 }
 
 /// A virtual placement (`U=1`) rendered wherever `U+10EEEE` placeholder cells
 /// reference `(id, placement)`.
 #[derive(Clone, Copy, Debug)]
-pub struct VirtualPlacement {
-    pub id: u32,
-    pub placement: u32,
-    pub cols: u32,
-    pub rows: u32,
+struct VirtualPlacement {
+    cols: u32,
+    rows: u32,
     seq: u64,
 }
-
-impl PartialEq for VirtualPlacement {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.placement == other.placement
-            && self.cols == other.cols
-            && self.rows == other.rows
-    }
-}
-
-impl Eq for VirtualPlacement {}
 
 /// A non-virtual `a=p` (`U=0`) that arrived while its `a=t` was still queued or
 /// decoding on [`DecodeWorker`]. Materialized into `placed` as soon as the
@@ -169,23 +166,19 @@ fn find_virtual_placement(
 /// Full snapshot of a pane's placements and stored image metadata (test helper).
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub struct ImageSnapshot {
-    pub placed: Vec<PlacedImage>,
+struct ImageSnapshot {
+    placed: Vec<PlacedImage>,
     stored: HashMap<u32, StoredImage>,
     virtual_placements: HashMap<(u32, u32), VirtualPlacement>,
 }
 
 #[cfg(test)]
 impl ImageSnapshot {
-    pub fn is_empty(&self) -> bool {
-        self.placed.is_empty() && self.stored.is_empty() && self.virtual_placements.is_empty()
-    }
-
-    pub fn stored(&self, id: u32) -> Option<&StoredImage> {
+    fn stored(&self, id: u32) -> Option<&StoredImage> {
         self.stored.get(&id)
     }
 
-    pub fn virtual_placement(&self, id: u32, placement: u32) -> Option<&VirtualPlacement> {
+    fn virtual_placement(&self, id: u32, placement: u32) -> Option<&VirtualPlacement> {
         find_virtual_placement(&self.virtual_placements, id, placement)
     }
 }
@@ -197,10 +190,10 @@ impl ImageSnapshot {
 /// `retired` is the other half of the fix for a browser that repaints at 60fps:
 /// each transmitted frame becomes a fresh [`RenderImage`] with a new atlas id,
 /// so the *previous* frame's GPU tile has to be dropped or the sprite atlas
-/// grows without bound (see [`take_retired`](ImageStore::take_retired)). The
-/// reader can't touch the atlas — that needs `&mut Window` — so it parks the
-/// superseded `Arc`s here once no live `stored` or `placed` entry references
-/// them, and the paint path drains and drops them.
+/// grows without bound (see [`take_paint_state`](ImageStore::take_paint_state)).
+/// The reader can't touch the atlas — that needs `&mut Window` — so it parks
+/// the superseded `Arc`s here once no live `stored` or `placed` entry
+/// references them, and the paint path drains and drops them.
 struct StoreInner {
     placed: Vec<PlacedImage>,
     stored: HashMap<u32, StoredImage>,
@@ -210,9 +203,7 @@ struct StoreInner {
     max_virtual_placements: usize,
     pending_direct: Vec<PendingDirectPlacement>,
     retired: Vec<Arc<RenderImage>>,
-    lru_clock: u64,
-    created_seq: u64,
-    vp_seq: u64,
+    seq: u64,
     next_synthetic_id: u32,
 }
 
@@ -227,28 +218,16 @@ impl Default for StoreInner {
             max_virtual_placements: MAX_VIRTUAL_PLACEMENTS,
             pending_direct: Vec::new(),
             retired: Vec::new(),
-            lru_clock: 0,
-            created_seq: 0,
-            vp_seq: 0,
+            seq: 0,
             next_synthetic_id: u32::MAX,
         }
     }
 }
 
 impl StoreInner {
-    fn next_clock(&mut self) -> u64 {
-        self.lru_clock = self.lru_clock.wrapping_add(1);
-        self.lru_clock
-    }
-
-    fn next_created_seq(&mut self) -> u64 {
-        self.created_seq = self.created_seq.wrapping_add(1);
-        self.created_seq
-    }
-
-    fn next_vp_seq(&mut self) -> u64 {
-        self.vp_seq = self.vp_seq.wrapping_add(1);
-        self.vp_seq
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
     }
 
     fn alloc_synthetic_id(&mut self) -> u32 {
@@ -278,19 +257,37 @@ impl StoreInner {
         None
     }
 
+    fn remove_stored(&mut self, key: u32, removed: &mut Vec<(Arc<RenderImage>, Arc<AtomicBool>)>) {
+        if let Some(s) = self.stored.remove(&key) {
+            self.stored_bytes = self.stored_bytes.saturating_sub(s.byte_size);
+            removed.push((s.data, s.painted));
+        }
+    }
+
+    fn retain_placed(
+        &mut self,
+        mut keep: impl FnMut(&PlacedImage) -> bool,
+        removed: &mut Vec<(Arc<RenderImage>, Arc<AtomicBool>)>,
+    ) {
+        self.placed.retain(|p| {
+            let keep_it = keep(p);
+            if !keep_it {
+                removed.push((p.data.clone(), p.painted.clone()));
+            }
+            keep_it
+        });
+    }
+
     fn push_placed(
         &mut self,
         img: PlacedImage,
         removed: &mut Vec<(Arc<RenderImage>, Arc<AtomicBool>)>,
     ) {
         if img.id != 0 {
-            self.placed.retain(|p| {
-                let same = p.id == img.id && p.placement == img.placement;
-                if same {
-                    removed.push((p.data.clone(), p.painted.clone()));
-                }
-                !same
-            });
+            self.retain_placed(
+                |p| !(p.id == img.id && p.placement == img.placement),
+                removed,
+            );
         }
         self.placed.push(img);
         let overflow = self.placed.len().saturating_sub(MAX_IMAGES);
@@ -302,17 +299,9 @@ impl StoreInner {
     }
 
     fn insert_virtual_placement(&mut self, id: u32, placement: u32, cols: u32, rows: u32) {
-        let seq = self.next_vp_seq();
-        self.virtual_placements.insert(
-            (id, placement),
-            VirtualPlacement {
-                id,
-                placement,
-                cols,
-                rows,
-                seq,
-            },
-        );
+        let seq = self.next_seq();
+        self.virtual_placements
+            .insert((id, placement), VirtualPlacement { cols, rows, seq });
         if self.virtual_placements.len() > self.max_virtual_placements {
             // First drop orphaned virtual placements whose image is not cached
             // (preserving the one we just inserted, which may precede `a=t`).
@@ -373,29 +362,6 @@ impl StoreInner {
             })
     }
 
-    fn has_any_placement_for_number(&self, number: u32) -> bool {
-        if number == 0 {
-            return false;
-        }
-        let stored_ids: Vec<u32> = self
-            .stored
-            .values()
-            .filter(|s| s.number == number)
-            .map(|s| s.id)
-            .collect();
-        self.placed
-            .iter()
-            .any(|p| p.number == number || stored_ids.contains(&p.id))
-            || self
-                .virtual_placements
-                .keys()
-                .any(|&(vp_id, _)| stored_ids.contains(&vp_id))
-            || self.pending_direct.iter().any(|p| {
-                p.placement.number == number
-                    || (p.placement.id != 0 && stored_ids.contains(&p.placement.id))
-            })
-    }
-
     fn retire_candidates(&mut self, candidates: Vec<(Arc<RenderImage>, Arc<AtomicBool>)>) {
         for (data, painted) in candidates {
             maybe_retire(
@@ -424,12 +390,9 @@ impl StoreInner {
             else {
                 break;
             };
-            if let Some(evicted) = self.stored.remove(&evict_key) {
-                self.stored_bytes = self.stored_bytes.saturating_sub(evicted.byte_size);
-                self.virtual_placements
-                    .retain(|&(id, _), _| id != evict_key);
-                removed.push((evicted.data, evicted.painted));
-            }
+            self.remove_stored(evict_key, removed);
+            self.virtual_placements
+                .retain(|&(id, _), _| id != evict_key);
         }
     }
 }
@@ -464,8 +427,8 @@ impl ImageStore {
     /// A new placement with the same `(id, placement)` replaces the existing
     /// one in place; anonymous images (`id == 0`) always append. Replaced
     /// frames are retired for atlas eviction once no live reference remains.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn place(&self, img: PlacedImage) {
+    #[cfg(test)]
+    pub(crate) fn place(&self, img: PlacedImage) {
         let Ok(mut inner) = self.0.lock() else { return };
         let mut removed = Vec::new();
         inner.push_placed(img, &mut removed);
@@ -479,7 +442,7 @@ impl ImageStore {
     ///   or virtual placement (`U=1`).
     /// - Any pending direct `a=p` placements waiting on this image are
     ///   materialized immediately.
-    pub fn insert_image(&self, frame: PendingFrame, decoded: (Arc<RenderImage>, u32, u32)) {
+    fn insert_image(&self, frame: PendingFrame, decoded: (Arc<RenderImage>, u32, u32)) {
         let Ok(mut inner) = self.0.lock() else { return };
         let (data, width_px, height_px) = decoded;
         let painted = Arc::new(AtomicBool::new(false));
@@ -497,8 +460,7 @@ impl ImageStore {
         };
 
         if let Some(key) = store_key {
-            let clock = inner.next_clock();
-            let created_seq = inner.next_created_seq();
+            let seq = inner.next_seq();
             if let Some(old) = inner.stored.insert(
                 key,
                 StoredImage {
@@ -509,8 +471,8 @@ impl ImageStore {
                     height_px,
                     byte_size,
                     painted: painted.clone(),
-                    created_seq,
-                    last_used: clock,
+                    created_seq: seq,
+                    last_used: seq,
                 },
             ) {
                 inner.stored_bytes = inner.stored_bytes.saturating_sub(old.byte_size);
@@ -551,44 +513,36 @@ impl ImageStore {
 
         // Materialize any `a=p` (`U=0`) direct placements that arrived while
         // this image was still queued/decoding.
-        if let Some(key) = store_key {
+        if let Some(key) = store_key
+            && !inner.pending_direct.is_empty()
+        {
             let mut matched = Vec::new();
             let mut remaining = Vec::with_capacity(inner.pending_direct.len());
             for pending in inner.pending_direct.drain(..) {
-                let id_match = pending.placement.id != 0 && pending.placement.id == frame.img.id;
-                let num_match = pending.placement.id == 0
-                    && pending.placement.number != 0
-                    && pending.placement.number == frame.img.number;
-                if id_match || num_match {
+                if upload_matches_placement(frame.img.id, frame.img.number, &pending.placement) {
                     matched.push(pending);
                 } else {
                     remaining.push(pending);
                 }
             }
             inner.pending_direct = remaining;
-            if !matched.is_empty() {
-                let clock = inner.next_clock();
-                if let Some(stored) = inner.stored.get_mut(&key) {
-                    stored.last_used = clock;
-                }
-                for pending in matched {
-                    inner.push_placed(
-                        PlacedImage {
-                            data: data.clone(),
-                            anchor_row: pending.anchor_row,
-                            anchor_col: pending.anchor_col,
-                            width_px,
-                            height_px,
-                            cols: pending.placement.cols,
-                            rows: pending.placement.rows,
-                            id: key,
-                            number: frame.img.number,
-                            placement: pending.placement.placement,
-                            painted: painted.clone(),
-                        },
-                        &mut removed,
-                    );
-                }
+            for pending in matched {
+                inner.push_placed(
+                    PlacedImage {
+                        data: data.clone(),
+                        anchor_row: pending.anchor_row,
+                        anchor_col: pending.anchor_col,
+                        width_px,
+                        height_px,
+                        cols: pending.placement.cols,
+                        rows: pending.placement.rows,
+                        id: key,
+                        number: frame.img.number,
+                        placement: pending.placement.placement,
+                        painted: painted.clone(),
+                    },
+                    &mut removed,
+                );
             }
         }
 
@@ -612,40 +566,24 @@ impl ImageStore {
             return;
         }
         if let Ok(mut inner) = self.0.lock() {
-            inner.pending_direct.retain(|p| {
-                let id_match = id != 0 && p.placement.id == id;
-                let num_match = number != 0 && p.placement.id == 0 && p.placement.number == number;
-                !(id_match || num_match)
-            });
+            inner
+                .pending_direct
+                .retain(|p| !upload_matches_placement(id, number, &p.placement));
         }
-    }
-
-    fn has_any_placement_for_id(&self, id: u32) -> bool {
-        self.0
-            .lock()
-            .map(|inner| inner.has_any_placement_for(id))
-            .unwrap_or(false)
-    }
-
-    fn has_any_placement_for_number(&self, number: u32) -> bool {
-        self.0
-            .lock()
-            .map(|inner| inner.has_any_placement_for_number(number))
-            .unwrap_or(false)
     }
 
     /// Apply an `a=p` placement command.
     ///
-    /// - `U=1` registers (or updates) a [`VirtualPlacement`] immediately, even
-    ///   if the image's `a=t` is still decoding; once decoding finishes and
-    ///   wakes the view, the placeholder paint path picks up both.
-    /// - `U=0` creates a direct [`PlacedImage`] from the cached [`StoredImage`]
-    ///   at `(anchor_row, anchor_col)`, or buffers it in `pending_direct` if
-    ///   the image has not finished decoding yet.
+    /// - `U=1` registers (or updates) a virtual placement immediately, even if
+    ///   the image's `a=t` is still decoding; once decoding finishes and wakes
+    ///   the view, the placeholder paint path picks up both.
+    /// - `U=0` creates a direct [`PlacedImage`] from the cached image at
+    ///   `(anchor_row, anchor_col)`, or buffers it in `pending_direct` if the
+    ///   image has not finished decoding yet.
     ///
     /// Returns `true` when the visible placement state changed and a repaint is
     /// warranted.
-    pub fn place_from_command(
+    fn place_from_command(
         &self,
         placement: ImagePlacement,
         anchor_row: i64,
@@ -664,9 +602,9 @@ impl ImageStore {
                     None => return false,
                 }
             };
-            let clock = inner.next_clock();
+            let seq = inner.next_seq();
             if let Some(stored) = inner.stored.get_mut(&effective_id) {
-                stored.last_used = clock;
+                stored.last_used = seq;
             }
             inner.insert_virtual_placement(
                 effective_id,
@@ -685,10 +623,10 @@ impl ImageStore {
             return false;
         };
 
-        let clock = inner.next_clock();
+        let seq = inner.next_seq();
         let (data, number, width_px, height_px, painted) = {
             let stored = inner.stored.get_mut(&key).unwrap();
-            stored.last_used = clock;
+            stored.last_used = seq;
             (
                 stored.data.clone(),
                 stored.number,
@@ -733,139 +671,121 @@ impl ImageStore {
     ///   placement == del.placement` (scoped to `del.id` when non-zero); for
     ///   `d=P`, also free any affected `stored` image with no remaining
     ///   placements.
-    pub fn delete(&self, del: &ImageDelete) {
-        let Ok(mut inner) = self.0.lock() else { return };
+    ///
+    /// Returns whether any placement still remains for `del` when `del.target`
+    /// is `b'I'` or `b'N'` with `del.placement != 0`, so [`DecodeInbox::delete`]
+    /// does not have to re-lock the store.
+    fn delete(&self, del: &ImageDelete) -> bool {
+        let Ok(mut inner) = self.0.lock() else {
+            return false;
+        };
         let mut removed = Vec::new();
-        match del.target {
-            b'a' => {
+        let free_stored = del.target.is_ascii_uppercase();
+
+        let stored_ids: Vec<u32> = match del.target {
+            b'a' | b'A' => {
                 for p in inner.placed.drain(..) {
                     removed.push((p.data, p.painted));
                 }
                 inner.virtual_placements.clear();
                 inner.pending_direct.clear();
-            }
-            b'A' => {
-                for p in inner.placed.drain(..) {
-                    removed.push((p.data, p.painted));
-                }
-                inner.virtual_placements.clear();
-                inner.pending_direct.clear();
-                for (_, s) in inner.stored.drain() {
-                    removed.push((s.data, s.painted));
-                }
-                inner.stored_bytes = 0;
-            }
-            b'i' | b'I' if del.id != 0 => {
-                let matches = |id: u32, p: u32| -> bool {
-                    id == del.id && (del.placement == 0 || p == del.placement)
-                };
-                inner.placed.retain(|p| {
-                    let drop_it = matches(p.id, p.placement);
-                    if drop_it {
-                        removed.push((p.data.clone(), p.painted.clone()));
+                if free_stored {
+                    for (_, s) in inner.stored.drain() {
+                        removed.push((s.data, s.painted));
                     }
-                    !drop_it
-                });
-                inner
-                    .virtual_placements
-                    .retain(|&(id, p), _| !matches(id, p));
-                inner
-                    .pending_direct
-                    .retain(|p| !matches(p.placement.id, p.placement.placement));
-                if del.target == b'I'
-                    && (del.placement == 0 || !inner.has_any_placement_for(del.id))
-                    && let Some(s) = inner.stored.remove(&del.id)
-                {
-                    inner.stored_bytes = inner.stored_bytes.saturating_sub(s.byte_size);
-                    removed.push((s.data, s.painted));
+                    inner.stored_bytes = 0;
                 }
+                inner.retire_candidates(removed);
+                return false;
             }
-            b'n' | b'N' if del.number != 0 => {
-                let stored_ids: Vec<u32> = inner
-                    .stored
-                    .values()
-                    .filter(|s| s.number == del.number)
-                    .map(|s| s.id)
-                    .collect();
-                inner.placed.retain(|p| {
-                    let id_or_num = p.number == del.number || stored_ids.contains(&p.id);
-                    let drop_it = id_or_num && (del.placement == 0 || p.placement == del.placement);
-                    if drop_it {
-                        removed.push((p.data.clone(), p.painted.clone()));
-                    }
-                    !drop_it
-                });
-                inner.virtual_placements.retain(|&(id, p), _| {
-                    let drop_it =
-                        stored_ids.contains(&id) && (del.placement == 0 || p == del.placement);
-                    !drop_it
-                });
-                inner.pending_direct.retain(|p| {
-                    let id_or_num = p.placement.number == del.number
-                        || (p.placement.id != 0 && stored_ids.contains(&p.placement.id));
-                    let drop_it =
-                        id_or_num && (del.placement == 0 || p.placement.placement == del.placement);
-                    !drop_it
-                });
-                if del.target == b'N' {
-                    for id in stored_ids {
-                        if (del.placement == 0 || !inner.has_any_placement_for(id))
-                            && let Some(s) = inner.stored.remove(&id)
-                        {
-                            inner.stored_bytes = inner.stored_bytes.saturating_sub(s.byte_size);
-                            removed.push((s.data, s.painted));
-                        }
-                    }
-                }
-            }
+            b'i' | b'I' if del.id != 0 => vec![del.id],
+            b'n' | b'N' if del.number != 0 => inner
+                .stored
+                .values()
+                .filter(|s| s.number == del.number)
+                .map(|s| s.id)
+                .collect(),
             b'p' | b'P' if del.placement != 0 => {
-                let matches = |id: u32, p: u32| -> bool {
-                    p == del.placement && (del.id == 0 || id == del.id)
-                };
-                let mut affected_ids: Vec<u32> = Vec::new();
                 if del.id != 0 {
-                    affected_ids.push(del.id);
-                }
-                inner.placed.retain(|p| {
-                    let drop_it = matches(p.id, p.placement);
-                    if drop_it {
-                        if p.id != 0 && !affected_ids.contains(&p.id) {
-                            affected_ids.push(p.id);
-                        }
-                        removed.push((p.data.clone(), p.painted.clone()));
-                    }
-                    !drop_it
-                });
-                inner.virtual_placements.retain(|&(id, p), _| {
-                    let drop_it = matches(id, p);
-                    if drop_it && id != 0 && !affected_ids.contains(&id) {
-                        affected_ids.push(id);
-                    }
-                    !drop_it
-                });
-                inner.pending_direct.retain(|p| {
-                    let drop_it = matches(p.placement.id, p.placement.placement);
-                    if drop_it && p.placement.id != 0 && !affected_ids.contains(&p.placement.id) {
-                        affected_ids.push(p.placement.id);
-                    }
-                    !drop_it
-                });
-                if del.target == b'P' {
-                    for id in affected_ids {
-                        if !inner.has_any_placement_for(id)
-                            && let Some(s) = inner.stored.remove(&id)
-                        {
-                            inner.stored_bytes = inner.stored_bytes.saturating_sub(s.byte_size);
-                            removed.push((s.data, s.painted));
-                        }
-                    }
+                    vec![del.id]
+                } else {
+                    Vec::new()
                 }
             }
             // A selector we don't model (or a guarded 0 id/number/placement):
             // leave the store untouched.
-            _ => {}
+            _ => return false,
+        };
+
+        let matches = |id: u32, number: u32, placement: u32| -> bool {
+            let p_ok = del.placement == 0 || placement == del.placement;
+            match del.target {
+                b'i' | b'I' => id == del.id && p_ok,
+                b'n' | b'N' => {
+                    let id_or_num = (number != 0 && number == del.number)
+                        || (id != 0 && stored_ids.contains(&id));
+                    id_or_num && p_ok
+                }
+                b'p' | b'P' => placement == del.placement && (del.id == 0 || id == del.id),
+                _ => false,
+            }
+        };
+
+        let mut extra_affected: Vec<u32> = Vec::new();
+        let mut note_affected = |id: u32| {
+            if del.target == b'P'
+                && id != 0
+                && !stored_ids.contains(&id)
+                && !extra_affected.contains(&id)
+            {
+                extra_affected.push(id);
+            }
+        };
+
+        inner.retain_placed(
+            |p| {
+                let drop_it = matches(p.id, p.number, p.placement);
+                if drop_it {
+                    note_affected(p.id);
+                }
+                !drop_it
+            },
+            &mut removed,
+        );
+        inner.virtual_placements.retain(|&(id, p), _| {
+            let drop_it = matches(id, 0, p);
+            if drop_it {
+                note_affected(id);
+            }
+            !drop_it
+        });
+        inner.pending_direct.retain(|p| {
+            let drop_it = matches(p.placement.id, p.placement.number, p.placement.placement);
+            if drop_it {
+                note_affected(p.placement.id);
+            }
+            !drop_it
+        });
+
+        let mut has_remaining = false;
+        if free_stored {
+            for id in stored_ids.into_iter().chain(extra_affected) {
+                if del.placement != 0 && inner.has_any_placement_for(id) {
+                    has_remaining |= matches!(del.target, b'I' | b'N');
+                } else {
+                    inner.remove_stored(id, &mut removed);
+                }
+            }
+            if del.target == b'N' && del.placement != 0 && !has_remaining {
+                has_remaining = inner.placed.iter().any(|p| p.number == del.number)
+                    || inner
+                        .pending_direct
+                        .iter()
+                        .any(|p| p.placement.number == del.number);
+            }
         }
         inner.retire_candidates(removed);
+        has_remaining
     }
 
     /// Drain retired atlas images and snapshot direct placements in one lock
@@ -882,15 +802,7 @@ impl ImageStore {
     pub fn take_paint_state(&self) -> (Vec<Arc<RenderImage>>, Vec<PlacedImage>) {
         self.0
             .lock()
-            .map(|mut s| {
-                let retired = std::mem::take(&mut s.retired);
-                let placed = if s.placed.is_empty() {
-                    Vec::new()
-                } else {
-                    s.placed.clone()
-                };
-                (retired, placed)
-            })
+            .map(|mut s| (std::mem::take(&mut s.retired), s.placed.clone()))
             .unwrap_or_default()
     }
 
@@ -901,12 +813,17 @@ impl ImageStore {
         &self,
         image_id: u32,
         placement_id: u32,
-        layout: impl FnOnce(&StoredImage, VirtualPlacement) -> Option<T>,
+        layout: impl FnOnce(PlaceholderDims) -> Option<T>,
     ) -> Option<(Arc<RenderImage>, T)> {
         let inner = self.0.lock().ok()?;
         let stored = inner.stored.get(&image_id)?;
-        let vp = *find_virtual_placement(&inner.virtual_placements, image_id, placement_id)?;
-        let computed = layout(stored, vp)?;
+        let vp = find_virtual_placement(&inner.virtual_placements, image_id, placement_id)?;
+        let computed = layout(PlaceholderDims {
+            width_px: stored.width_px,
+            height_px: stored.height_px,
+            cols: vp.cols,
+            rows: vp.rows,
+        })?;
         stored.painted.store(true, Ordering::Release);
         Some((stored.data.clone(), computed))
     }
@@ -914,25 +831,13 @@ impl ImageStore {
     /// Snapshot the placed images, cached image metadata, and virtual
     /// placements (test helper).
     #[cfg(test)]
-    pub fn snapshot(&self) -> ImageSnapshot {
+    fn snapshot(&self) -> ImageSnapshot {
         self.0
             .lock()
             .map(|s| ImageSnapshot {
-                placed: if s.placed.is_empty() {
-                    Vec::new()
-                } else {
-                    s.placed.clone()
-                },
-                stored: if s.stored.is_empty() {
-                    HashMap::new()
-                } else {
-                    s.stored.clone()
-                },
-                virtual_placements: if s.virtual_placements.is_empty() {
-                    HashMap::new()
-                } else {
-                    s.virtual_placements.clone()
-                },
+                placed: s.placed.clone(),
+                stored: s.stored.clone(),
+                virtual_placements: s.virtual_placements.clone(),
             })
             .unwrap_or_default()
     }
@@ -957,37 +862,6 @@ impl ImageStore {
                 current
             })
             .unwrap_or(false)
-    }
-
-    /// Claim one still-current cached image immediately before painting it via
-    /// Unicode placeholders (test helper).
-    #[cfg(test)]
-    pub fn claim_stored_for_paint(&self, image: &StoredImage) -> bool {
-        self.0
-            .lock()
-            .map(|inner| {
-                let current = inner
-                    .stored
-                    .get(&image.id)
-                    .is_some_and(|stored| Arc::ptr_eq(&stored.data, &image.data));
-                if current {
-                    image.painted.store(true, Ordering::Release);
-                }
-                current
-            })
-            .unwrap_or(false)
-    }
-
-    /// Take the render images retired since the last call, for the paint path to
-    /// evict from the sprite atlas (`Window::drop_image`). Draining here — the
-    /// one place with `&mut Window` — is what stops a 60fps re-transmitting
-    /// sender from leaking a GPU tile per frame and dragging the compositor down.
-    #[cfg(test)]
-    pub fn take_retired(&self) -> Vec<Arc<RenderImage>> {
-        self.0
-            .lock()
-            .map(|mut s| std::mem::take(&mut s.retired))
-            .unwrap_or_default()
     }
 
     /// Drain every image that may have an atlas allocation when its pane is
@@ -1022,19 +896,12 @@ impl ImageStore {
     /// Drop everything (the grid was cleared, so every anchor is meaningless).
     /// Painted frames are retired so their atlas tiles are still evicted.
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.0.lock() {
-            let mut removed = Vec::new();
-            for p in inner.placed.drain(..) {
-                removed.push((p.data, p.painted));
-            }
-            for (_, s) in inner.stored.drain() {
-                removed.push((s.data, s.painted));
-            }
-            inner.stored_bytes = 0;
-            inner.virtual_placements.clear();
-            inner.pending_direct.clear();
-            inner.retire_candidates(removed);
-        }
+        self.delete(&ImageDelete {
+            target: b'A',
+            id: 0,
+            number: 0,
+            placement: 0,
+        });
     }
 }
 
@@ -1096,94 +963,41 @@ fn classify_frame_delete(
     identity: FrameIdentity,
     number: u32,
     display: bool,
-    has_address: bool,
     keep_stored_data: bool,
     del: &ImageDelete,
 ) -> FrameDeleteAction {
-    match del.target {
-        b'A' => FrameDeleteAction::Cancel,
-        b'a' => {
-            if !display {
-                FrameDeleteAction::Keep
-            } else if has_address {
-                FrameDeleteAction::SuppressDisplay
-            } else {
-                FrameDeleteAction::Cancel
-            }
+    let matches = match del.target {
+        b'a' | b'A' => true,
+        b'i' | b'I' if del.id != 0 => {
+            identity.id == del.id && (del.placement == 0 || identity.placement == del.placement)
         }
-        b'i' if del.id != 0 => {
-            let matches = identity.id == del.id
-                && (del.placement == 0 || identity.placement == del.placement);
-            if !matches || !display {
-                FrameDeleteAction::Keep
-            } else if has_address {
-                FrameDeleteAction::SuppressDisplay
-            } else {
-                FrameDeleteAction::Cancel
-            }
+        b'n' | b'N' if del.number != 0 => {
+            number == del.number && (del.placement == 0 || identity.placement == del.placement)
         }
-        b'I' if del.id != 0 => {
-            let matches = identity.id == del.id
-                && (del.placement == 0 || identity.placement == del.placement);
-            if !matches {
-                FrameDeleteAction::Keep
-            } else if del.placement != 0 && keep_stored_data {
-                if display {
-                    FrameDeleteAction::SuppressDisplay
-                } else {
-                    FrameDeleteAction::Keep
-                }
-            } else {
-                FrameDeleteAction::Cancel
-            }
+        b'p' | b'P' if del.placement != 0 => {
+            identity.placement == del.placement && (del.id == 0 || identity.id == del.id)
         }
-        b'n' if del.number != 0 => {
-            let matches =
-                number == del.number && (del.placement == 0 || identity.placement == del.placement);
-            if !matches || !display {
-                FrameDeleteAction::Keep
-            } else if has_address {
-                FrameDeleteAction::SuppressDisplay
-            } else {
-                FrameDeleteAction::Cancel
-            }
+        _ => false,
+    };
+    if !matches {
+        return FrameDeleteAction::Keep;
+    }
+    if del.target.is_ascii_lowercase() {
+        if !display {
+            FrameDeleteAction::Keep
+        } else if identity.id != 0 || number != 0 {
+            FrameDeleteAction::SuppressDisplay
+        } else {
+            FrameDeleteAction::Cancel
         }
-        b'N' if del.number != 0 => {
-            let matches =
-                number == del.number && (del.placement == 0 || identity.placement == del.placement);
-            if !matches {
-                FrameDeleteAction::Keep
-            } else if del.placement != 0 && keep_stored_data {
-                if display {
-                    FrameDeleteAction::SuppressDisplay
-                } else {
-                    FrameDeleteAction::Keep
-                }
-            } else {
-                FrameDeleteAction::Cancel
-            }
+    } else if del.placement != 0 && keep_stored_data {
+        if display {
+            FrameDeleteAction::SuppressDisplay
+        } else {
+            FrameDeleteAction::Keep
         }
-        b'p' if del.placement != 0 => {
-            let matches =
-                identity.placement == del.placement && (del.id == 0 || identity.id == del.id);
-            if !matches || !display {
-                FrameDeleteAction::Keep
-            } else if has_address {
-                FrameDeleteAction::SuppressDisplay
-            } else {
-                FrameDeleteAction::Cancel
-            }
-        }
-        b'P' if del.placement != 0 => {
-            let matches =
-                identity.placement == del.placement && (del.id == 0 || identity.id == del.id);
-            if matches {
-                FrameDeleteAction::Cancel
-            } else {
-                FrameDeleteAction::Keep
-            }
-        }
-        _ => FrameDeleteAction::Keep,
+    } else {
+        FrameDeleteAction::Cancel
     }
 }
 
@@ -1210,7 +1024,7 @@ struct InFlight {
     identity: FrameIdentity,
     number: u32,
     display: bool,
-    has_address: bool,
+    action: Option<InFlightAction>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1225,7 +1039,6 @@ struct InboxState {
     pending_bytes: usize,
     latest: Vec<(FrameIdentity, u64)>,
     in_flight: Option<InFlight>,
-    in_flight_action: Option<(u64, InFlightAction)>,
     next_sequence: u64,
     closed: bool,
 }
@@ -1321,7 +1134,7 @@ impl DecodeInbox {
         };
         if !placement.unicode_placeholder {
             let in_flight_match = state.in_flight.is_some_and(|inf| {
-                state.in_flight_action != Some((inf.sequence, InFlightAction::Cancel))
+                inf.action != Some(InFlightAction::Cancel)
                     && upload_matches_placement(inf.identity.id, inf.number, &placement)
             });
             let pending_match = state.pending.iter().any(|queued| {
@@ -1339,13 +1152,13 @@ impl DecodeInbox {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        // Apply to `store` first (strict `inbox.state -> store.0` lock order)
-        // so placement-scoped `d=I` / `d=N` can tell whether another active
-        // placement still needs the stored image data.
-        store.delete(del);
+        // Apply to `store` first (strict `inbox.state -> store.0` lock order);
+        // `store.delete` returns whether another active placement still needs
+        // the stored data for placement-scoped `d=I` / `d=N`.
+        let store_has_remaining = store.delete(del);
         let keep_stored_data = match del.target {
             b'I' if del.id != 0 && del.placement != 0 => {
-                store.has_any_placement_for_id(del.id)
+                store_has_remaining
                     || state.pending.iter().any(|q| {
                         q.identity.id == del.id
                             && q.frame.img.display
@@ -1353,7 +1166,7 @@ impl DecodeInbox {
                     })
             }
             b'N' if del.number != 0 && del.placement != 0 => {
-                store.has_any_placement_for_number(del.number)
+                store_has_remaining
                     || state.pending.iter().any(|q| {
                         q.frame.img.number == del.number
                             && q.frame.img.display
@@ -1362,29 +1175,28 @@ impl DecodeInbox {
             }
             _ => false,
         };
-        if let Some(in_flight) = state.in_flight {
+        if let Some(in_flight) = state.in_flight.as_mut() {
+            let identity = in_flight.identity;
+            let sequence = in_flight.sequence;
             match classify_frame_delete(
-                in_flight.identity,
+                identity,
                 in_flight.number,
                 in_flight.display,
-                in_flight.has_address,
                 keep_stored_data,
                 del,
             ) {
                 FrameDeleteAction::Cancel => {
-                    state.in_flight_action = Some((in_flight.sequence, InFlightAction::Cancel));
+                    in_flight.action = Some(InFlightAction::Cancel);
                     remove_latest_if(
                         &mut state.latest,
-                        (in_flight.identity.id != 0).then_some(in_flight.identity),
-                        in_flight.sequence,
+                        (identity.id != 0).then_some(identity),
+                        sequence,
                     );
                 }
                 FrameDeleteAction::SuppressDisplay => {
-                    // Never downgrade an existing Cancel for the same sequence.
-                    if state.in_flight_action != Some((in_flight.sequence, InFlightAction::Cancel))
-                    {
-                        state.in_flight_action =
-                            Some((in_flight.sequence, InFlightAction::SuppressDisplay));
+                    // Never downgrade an existing Cancel.
+                    if in_flight.action != Some(InFlightAction::Cancel) {
+                        in_flight.action = Some(InFlightAction::SuppressDisplay);
                     }
                 }
                 FrameDeleteAction::Keep => {}
@@ -1392,12 +1204,10 @@ impl DecodeInbox {
         }
         let mut kept = VecDeque::with_capacity(state.pending.len());
         while let Some(mut queued) = state.pending.pop_front() {
-            let has_address = queued.frame.img.id != 0 || queued.frame.img.number != 0;
             match classify_frame_delete(
                 queued.identity,
                 queued.frame.img.number,
                 queued.frame.img.display,
-                has_address,
                 keep_stored_data,
                 del,
             ) {
@@ -1437,7 +1247,7 @@ impl DecodeInbox {
             identity: queued.identity,
             number: queued.frame.img.number,
             display: queued.frame.img.display,
-            has_address: queued.frame.img.id != 0 || queued.frame.img.number != 0,
+            action: None,
         });
         Some(queued)
     }
@@ -1451,24 +1261,19 @@ impl DecodeInbox {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        state.in_flight = None;
-        if let Some((seq, action)) = state.in_flight_action
-            && seq == queued.sequence
-        {
-            state.in_flight_action = None;
-            match action {
-                InFlightAction::Cancel => {
-                    remove_latest_if(
-                        &mut state.latest,
-                        queued.replaceable.then_some(queued.identity),
-                        queued.sequence,
-                    );
-                    return false;
-                }
-                InFlightAction::SuppressDisplay => {
-                    queued.frame.img.display = false;
-                }
+        match state.in_flight.take().and_then(|inf| inf.action) {
+            Some(InFlightAction::Cancel) => {
+                remove_latest_if(
+                    &mut state.latest,
+                    queued.replaceable.then_some(queued.identity),
+                    queued.sequence,
+                );
+                return false;
             }
+            Some(InFlightAction::SuppressDisplay) => {
+                queued.frame.img.display = false;
+            }
+            None => {}
         }
         if queued.replaceable
             && !state.latest.iter().any(|(identity, sequence)| {
@@ -1490,12 +1295,6 @@ impl DecodeInbox {
     fn discard(&self, queued: QueuedFrame, store: &ImageStore) {
         if let Ok(mut state) = self.state.lock() {
             state.in_flight = None;
-            if state
-                .in_flight_action
-                .is_some_and(|(seq, _)| seq == queued.sequence)
-            {
-                state.in_flight_action = None;
-            }
             remove_latest_if(
                 &mut state.latest,
                 queued.replaceable.then_some(queued.identity),
@@ -1755,6 +1554,53 @@ mod tests {
         }
     }
 
+    fn direct_place(id: u32, number: u32, placement: u32, cols: u32, rows: u32) -> ImagePlacement {
+        ImagePlacement {
+            id,
+            number,
+            placement,
+            cols,
+            rows,
+            unicode_placeholder: false,
+        }
+    }
+
+    fn virtual_place(id: u32, placement: u32, cols: u32, rows: u32) -> ImagePlacement {
+        ImagePlacement {
+            id,
+            number: 0,
+            placement,
+            cols,
+            rows,
+            unicode_placeholder: true,
+        }
+    }
+
+    fn spawn_blocked_worker(
+        store: ImageStore,
+        block_once: bool,
+    ) -> (
+        DecodeWorker,
+        Arc<std::sync::Barrier>,
+        Arc<std::sync::Barrier>,
+    ) {
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let blocked = Arc::new(AtomicBool::new(false));
+        let worker = DecodeWorker::spawn_with_decoder(store, || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                if !block_once || !blocked.swap(true, Ordering::SeqCst) {
+                    entered.wait();
+                    release.wait();
+                }
+                decode(img)
+            }
+        });
+        (worker, entered, release)
+    }
+
     #[test]
     fn decodes_rgba_and_swaps_to_bgra() {
         let mut img = Image {
@@ -1840,13 +1686,13 @@ mod tests {
         // A same-id re-transmit (what a 60fps browser does) must retire the old
         // frame's render image so the paint path can evict its atlas tile.
         store.place(placed(7, 1));
-        assert_eq!(store.snapshot().placed.len(), 1, "still one live placement");
-        assert_eq!(
-            store.take_retired().len(),
-            1,
-            "the superseded frame is retired"
+        let (retired, live) = store.take_paint_state();
+        assert_eq!(live.len(), 1, "still one live placement");
+        assert_eq!(retired.len(), 1, "the superseded frame is retired");
+        assert!(
+            store.take_paint_state().0.is_empty(),
+            "draining is one-shot"
         );
-        assert!(store.take_retired().is_empty(), "draining is one-shot");
     }
 
     #[test]
@@ -1857,16 +1703,16 @@ mod tests {
         for image in store.snapshot().placed {
             assert!(store.claim_for_paint(&image));
         }
-        let _ = store.take_retired(); // drain the (none) from placement
+        assert!(store.take_paint_state().0.is_empty());
         store.delete(&del(b'i', 1, 0));
         assert_eq!(
-            store.take_retired().len(),
+            store.take_paint_state().0.len(),
             1,
             "the deleted frame is retired"
         );
         store.clear();
         assert_eq!(
-            store.take_retired().len(),
+            store.take_paint_state().0.len(),
             1,
             "clear retires the survivor too"
         );
@@ -1878,9 +1724,10 @@ mod tests {
         for _ in 0..100 {
             store.place(placed(7, 1));
         }
-        assert_eq!(store.snapshot().placed.len(), 1);
+        let (retired, live) = store.take_paint_state();
+        assert_eq!(live.len(), 1);
         assert!(
-            store.take_retired().is_empty(),
+            retired.is_empty(),
             "a background tab never uploaded these frames to the atlas"
         );
     }
@@ -1980,42 +1827,12 @@ mod tests {
     }
 
     /// A burst of same-id frames (what a re-transmitting browser produces faster
-    /// than the decoder drains) collapses to a single live placement — stale
-    /// frames are coalesced away rather than each costing an inflate.
+    /// than the decoder drains) stays bounded to one pending frame before decode
+    /// and collapses to a single live placement once drained.
     #[test]
-    fn worker_coalesces_a_same_id_burst_to_one_placement() {
+    fn same_id_burst_is_bounded_and_coalesces_to_one_placement() {
         let store = ImageStore::new();
-        let worker = DecodeWorker::spawn(store.clone(), || {});
-        for _ in 0..50 {
-            worker.submit(frame(9));
-        }
-        drop(worker); // drains + joins
-        assert_eq!(
-            store.snapshot().placed.len(),
-            1,
-            "a same-id burst leaves exactly one live frame"
-        );
-    }
-
-    #[test]
-    fn same_id_burst_is_bounded_before_decoder_can_drain() {
-        use std::sync::Barrier;
-
-        let store = ImageStore::new();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker = DecodeWorker::spawn_with_decoder(store, || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                if !blocked.swap(true, Ordering::SeqCst) {
-                    entered.wait();
-                    release.wait();
-                }
-                decode(img)
-            }
-        });
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), true);
 
         worker.submit(frame(9));
         entered.wait();
@@ -2030,85 +1847,44 @@ mod tests {
             pending, 1,
             "same-id frames must replace the pending frame before decode"
         );
-    }
-
-    #[test]
-    fn delete_cancels_a_frame_already_being_decoded() {
-        use std::sync::Barrier;
-
-        let store = ImageStore::new();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                entered.wait();
-                release.wait();
-                decode(img)
-            }
-        });
-
-        worker.submit(frame(9));
-        entered.wait();
-        worker.delete(&delete_id(9));
-        release.wait();
-        drop(worker);
-
-        assert!(
-            store.snapshot().placed.is_empty(),
-            "an in-flight frame deleted before decode completed must stay deleted"
+        assert_eq!(
+            store.snapshot().placed.len(),
+            1,
+            "a same-id burst leaves exactly one live frame"
         );
     }
 
     #[test]
-    fn delete_all_cancels_an_anonymous_frame_already_being_decoded() {
-        use std::sync::Barrier;
+    fn delete_cancels_in_flight_named_and_anonymous_frames() {
+        for (id, delete_cmd, msg) in [
+            (
+                9,
+                delete_id(9),
+                "an in-flight frame deleted before decode completed must stay deleted",
+            ),
+            (
+                0,
+                del(b'A', 0, 0),
+                "delete-all must cancel anonymous in-flight frames too",
+            ),
+        ] {
+            let store = ImageStore::new();
+            let (worker, entered, release) = spawn_blocked_worker(store.clone(), false);
 
-        let store = ImageStore::new();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                entered.wait();
-                release.wait();
-                decode(img)
-            }
-        });
+            worker.submit(frame(id));
+            entered.wait();
+            worker.delete(&delete_cmd);
+            release.wait();
+            drop(worker);
 
-        worker.submit(frame(0));
-        entered.wait();
-        worker.delete(&del(b'A', 0, 0));
-        release.wait();
-        drop(worker);
-
-        assert!(
-            store.snapshot().placed.is_empty(),
-            "delete-all must cancel anonymous in-flight frames too"
-        );
+            assert!(store.snapshot().placed.is_empty(), "{msg}");
+        }
     }
 
     #[test]
     fn retransmit_after_delete_wins_over_the_old_in_flight_frame() {
-        use std::sync::Barrier;
-
         let store = ImageStore::new();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let blocked = Arc::new(AtomicBool::new(false));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                if !blocked.swap(true, Ordering::SeqCst) {
-                    entered.wait();
-                    release.wait();
-                }
-                decode(img)
-            }
-        });
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), true);
 
         worker.submit(frame(9));
         entered.wait();
@@ -2153,61 +1929,31 @@ mod tests {
         assert!(snap.stored(42).is_some(), "a=t must cache the image");
 
         // Now place it via `a=p` (`U=0`).
-        assert!(store.place_from_command(
-            ImagePlacement {
-                id: 42,
-                number: 0,
-                placement: 3,
-                cols: 12,
-                rows: 6,
-                unicode_placeholder: false,
-            },
-            10,
-            4,
-        ));
+        assert!(store.place_from_command(direct_place(42, 0, 3, 12, 6), 10, 4));
         let snap = store.snapshot();
         assert_eq!(snap.placed.len(), 1);
-        assert_eq!(snap.placed[0].id, 42);
-        assert_eq!(snap.placed[0].placement, 3);
         assert_eq!(
-            (snap.placed[0].anchor_row, snap.placed[0].anchor_col),
-            (10, 4)
+            (
+                snap.placed[0].id,
+                snap.placed[0].placement,
+                snap.placed[0].anchor_row,
+                snap.placed[0].anchor_col,
+                snap.placed[0].cols,
+                snap.placed[0].rows,
+            ),
+            (42, 3, 10, 4, 12, 6)
         );
-        assert_eq!((snap.placed[0].cols, snap.placed[0].rows), (12, 6));
     }
 
     #[test]
     fn direct_place_arriving_before_transmit_decode_materializes_on_completion() {
-        use std::sync::Barrier;
-
         let store = ImageStore::new();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                entered.wait();
-                release.wait();
-                decode(img)
-            }
-        });
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), false);
 
         worker.submit(transmit_frame(55));
         entered.wait();
         // `a=p` arrives while `a=t` is still decoding on the worker thread.
-        assert!(!worker.place(
-            ImagePlacement {
-                id: 55,
-                number: 0,
-                placement: 2,
-                cols: 8,
-                rows: 4,
-                unicode_placeholder: false,
-            },
-            7,
-            3,
-        ));
+        assert!(!worker.place(direct_place(55, 0, 2, 8, 4), 7, 3));
         assert!(store.snapshot().placed.is_empty());
 
         release.wait();
@@ -2215,37 +1961,28 @@ mod tests {
 
         let snap = store.snapshot();
         assert_eq!(snap.placed.len(), 1);
-        assert_eq!(snap.placed[0].id, 55);
-        assert_eq!(snap.placed[0].placement, 2);
         assert_eq!(
-            (snap.placed[0].anchor_row, snap.placed[0].anchor_col),
-            (7, 3)
+            (
+                snap.placed[0].id,
+                snap.placed[0].placement,
+                snap.placed[0].anchor_row,
+                snap.placed[0].anchor_col,
+                snap.placed[0].cols,
+                snap.placed[0].rows,
+            ),
+            (55, 2, 7, 3, 8, 4)
         );
-        assert_eq!((snap.placed[0].cols, snap.placed[0].rows), (8, 4));
     }
 
     #[test]
     fn direct_place_waits_for_in_flight_reupload_instead_of_binding_stale_cache() {
-        use std::sync::Barrier;
-
         let store = ImageStore::new();
         // Seed cache with red pixels for id 5.
         let v1_decoded = decode(&mut red_pixel()).unwrap();
         store.insert_image(transmit_frame(5), v1_decoded);
 
         // Start an in-flight re-upload of id 5 with green pixels (RGBA [0, 255, 0, 255]).
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                entered.wait();
-                release.wait();
-                decode(img)
-            }
-        });
-
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), false);
         let mut v2 = transmit_frame(5);
         v2.img.data = vec![0x00, 0xff, 0x00, 0xff];
         worker.submit(v2);
@@ -2253,18 +1990,7 @@ mod tests {
 
         // `a=p, U=0, i=5` arrives while v2 is still decoding: must queue for v2,
         // NOT immediately place stale v1.
-        assert!(!worker.place(
-            ImagePlacement {
-                id: 5,
-                number: 0,
-                placement: 1,
-                cols: 4,
-                rows: 2,
-                unicode_placeholder: false,
-            },
-            3,
-            1,
-        ));
+        assert!(!worker.place(direct_place(5, 0, 1, 4, 2), 3, 1));
         assert!(store.snapshot().placed.is_empty());
 
         release.wait();
@@ -2286,69 +2012,44 @@ mod tests {
         worker.submit(transmit_frame(100));
         drop(worker);
 
-        let vp_cmd = ImagePlacement {
-            id: 100,
-            number: 0,
-            placement: 11,
-            cols: 20,
-            rows: 10,
-            unicode_placeholder: true,
-        };
-        assert!(store.place_from_command(vp_cmd, 0, 0));
-        {
-            let snap = store.snapshot();
-            let stored = snap.stored(100).unwrap();
-            assert!(store.claim_stored_for_paint(stored));
-            assert_eq!(
-                snap.virtual_placement(100, 11),
-                Some(&VirtualPlacement {
-                    id: 100,
-                    placement: 11,
-                    cols: 20,
-                    rows: 10,
-                    seq: 0,
-                })
-            );
-        }
+        assert!(store.place_from_command(virtual_place(100, 11, 20, 10), 0, 0));
+        let (data, dims) = store
+            .claim_placeholder_if(100, 11, Some)
+            .expect("virtual placement (100, 11) should resolve");
+        assert_eq!(
+            dims,
+            PlaceholderDims {
+                width_px: 1,
+                height_px: 1,
+                cols: 20,
+                rows: 10,
+            }
+        );
 
         // snacks.nvim hides preview using lowercase `d=i`: placement goes away,
         // cached image MUST stay intact and NOT be retired.
         store.delete(&del(b'i', 100, 0));
-        assert!(store.take_retired().is_empty());
-        {
-            let snap = store.snapshot();
-            assert!(snap.virtual_placement(100, 11).is_none());
-            assert!(snap.stored(100).is_some(), "lowercase d=i must keep stored");
-        }
+        assert!(store.take_paint_state().0.is_empty());
+        assert!(store.claim_placeholder_if(100, 11, Some).is_none());
+        assert!(
+            store.snapshot().stored(100).is_some(),
+            "lowercase d=i must keep stored"
+        );
 
         // Later re-display with only `a=p` works without re-transmitting.
-        assert!(store.place_from_command(
-            ImagePlacement {
-                placement: 12,
-                cols: 30,
-                rows: 15,
-                ..vp_cmd
-            },
-            0,
-            0,
-        ));
-        let snap = store.snapshot();
-        assert_eq!(
-            snap.virtual_placement(100, 12),
-            Some(&VirtualPlacement {
-                id: 100,
-                placement: 12,
-                cols: 30,
-                rows: 15,
-                seq: 0,
-            })
-        );
+        assert!(store.place_from_command(virtual_place(100, 12, 30, 15), 0, 0));
+        let (_, dims) = store
+            .claim_placeholder_if(100, 12, Some)
+            .expect("re-displayed placement (100, 12) should resolve");
+        assert_eq!((dims.cols, dims.rows), (30, 15));
 
         // Uppercase `d=I` frees cached image and retires the painted RenderImage once.
         store.delete(&del(b'I', 100, 0));
         assert!(store.snapshot().stored(100).is_none());
-        assert_eq!(store.take_retired().len(), 1);
-        assert!(store.take_retired().is_empty());
+        let (retired, _) = store.take_paint_state();
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &data));
+        assert!(store.take_paint_state().0.is_empty());
     }
 
     #[test]
@@ -2356,30 +2057,8 @@ mod tests {
         let store = ImageStore::new();
         let decoded = decode(&mut red_pixel()).unwrap();
         store.insert_image(transmit_frame(20), decoded);
-        store.place_from_command(
-            ImagePlacement {
-                id: 20,
-                number: 0,
-                placement: 1,
-                cols: 4,
-                rows: 2,
-                unicode_placeholder: false,
-            },
-            0,
-            0,
-        );
-        store.place_from_command(
-            ImagePlacement {
-                id: 20,
-                number: 0,
-                placement: 2,
-                cols: 4,
-                rows: 2,
-                unicode_placeholder: false,
-            },
-            5,
-            0,
-        );
+        store.place_from_command(direct_place(20, 0, 1, 4, 2), 0, 0);
+        store.place_from_command(direct_place(20, 0, 2, 4, 2), 5, 0);
 
         // Delete only placement 1 with lowercase d=i.
         store.delete(&del(b'i', 20, 1));
@@ -2389,11 +2068,11 @@ mod tests {
         assert!(snap.stored(20).is_some());
 
         // Uppercase d=I scoped to placement 1 keeps stored while placement 2 survives.
-        store.delete(&del(b'I', 20, 1));
+        assert!(store.delete(&del(b'I', 20, 1)));
         assert!(store.snapshot().stored(20).is_some());
 
         // Uppercase d=I scoped to the last remaining placement (2) frees stored too.
-        store.delete(&del(b'I', 20, 2));
+        assert!(!store.delete(&del(b'I', 20, 2)));
         let snap = store.snapshot();
         assert!(snap.placed.is_empty());
         assert!(snap.stored(20).is_none());
@@ -2401,34 +2080,11 @@ mod tests {
 
     #[test]
     fn delete_by_id_with_placement_downgrades_in_flight_when_other_placement_survives() {
-        use std::sync::Barrier;
-
         let store = ImageStore::new();
         // Register virtual placement `(5, 2)` ahead of time.
-        store.place_from_command(
-            ImagePlacement {
-                id: 5,
-                number: 0,
-                placement: 2,
-                cols: 10,
-                rows: 5,
-                unicode_placeholder: true,
-            },
-            0,
-            0,
-        );
+        store.place_from_command(virtual_place(5, 2, 10, 5), 0, 0);
 
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                entered.wait();
-                release.wait();
-                decode(img)
-            }
-        });
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), false);
 
         // Submit `a=T, i=5, p=1` in flight.
         let mut f = frame(5);
@@ -2453,8 +2109,6 @@ mod tests {
 
     #[test]
     fn delete_guards_ignore_zero_id_and_zero_placement() {
-        use std::sync::Barrier;
-
         let store = ImageStore::new();
         store.place(placed(0, 0)); // anonymous placement
         let decoded = decode(&mut red_pixel()).unwrap();
@@ -2467,17 +2121,7 @@ mod tests {
 
         // `d=p` / `d=P` with `placement == 0` (e.g. cell delete `a=d,d=P,x=1,y=1`)
         // must NOT wipe `placement == 0` images or cancel in-flight `a=t` uploads.
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                entered.wait();
-                release.wait();
-                decode(img)
-            }
-        });
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), false);
 
         worker.submit(transmit_frame(9));
         entered.wait();
@@ -2499,18 +2143,7 @@ mod tests {
         f.img.placement = 1;
         let decoded = decode(&mut red_pixel()).unwrap();
         store.insert_image(f, decoded);
-        store.place_from_command(
-            ImagePlacement {
-                id: 0,
-                number: 77,
-                placement: 2,
-                cols: 4,
-                rows: 2,
-                unicode_placeholder: false,
-            },
-            5,
-            0,
-        );
+        store.place_from_command(direct_place(0, 77, 2, 4, 2), 5, 0);
 
         // Lowercase `d=n, I=77, p=1` removes only placement 1 and keeps stored.
         store.delete(&ImageDelete {
@@ -2525,12 +2158,12 @@ mod tests {
         assert!(snap.stored(10).is_some());
 
         // Uppercase `d=N, I=77, p=2` deletes last placement and frees stored.
-        store.delete(&ImageDelete {
+        assert!(!store.delete(&ImageDelete {
             target: b'N',
             id: 0,
             number: 77,
             placement: 2,
-        });
+        }));
         let snap = store.snapshot();
         assert!(snap.placed.is_empty());
         assert!(snap.stored(10).is_none());
@@ -2553,32 +2186,10 @@ mod tests {
         store.insert_image(f2, d2);
 
         // Touch older upload #1 via explicit `i=1` so its `last_used` > #2's `last_used`.
-        store.place_from_command(
-            ImagePlacement {
-                id: 1,
-                number: 0,
-                placement: 1,
-                cols: 2,
-                rows: 2,
-                unicode_placeholder: true,
-            },
-            0,
-            0,
-        );
+        store.place_from_command(virtual_place(1, 1, 2, 2), 0, 0);
 
         // Now place by `I=99` (`id == 0`): must pick most recently uploaded (#2).
-        assert!(store.place_from_command(
-            ImagePlacement {
-                id: 0,
-                number: 99,
-                placement: 5,
-                cols: 2,
-                rows: 2,
-                unicode_placeholder: false,
-            },
-            0,
-            0,
-        ));
+        assert!(store.place_from_command(direct_place(0, 99, 5, 2, 2), 0, 0));
         let snap = store.snapshot();
         assert_eq!(snap.placed.len(), 1);
         assert_eq!(snap.placed[0].id, 2);
@@ -2600,32 +2211,20 @@ mod tests {
         // Lowercase `d=i` drops `placed` while `stored[7]` still holds the Arc.
         store.delete(&del(b'i', 7, 0));
         assert!(
-            store.take_retired().is_empty(),
+            store.take_paint_state().0.is_empty(),
             "must not retire while stored still holds the RenderImage"
         );
 
         // Uppercase `d=I` drops `stored[7]`; now zero references remain → retire once.
         store.delete(&del(b'I', 7, 0));
-        assert_eq!(store.take_retired().len(), 1);
-        assert!(store.take_retired().is_empty());
+        assert_eq!(store.take_paint_state().0.len(), 1);
+        assert!(store.take_paint_state().0.is_empty());
     }
 
     #[test]
     fn lowercase_delete_does_not_cancel_in_flight_transmit_only_upload() {
-        use std::sync::Barrier;
-
         let store = ImageStore::new();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
-            let entered = entered.clone();
-            let release = release.clone();
-            move |img| {
-                entered.wait();
-                release.wait();
-                decode(img)
-            }
-        });
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), false);
 
         worker.submit(transmit_frame(33));
         entered.wait();
@@ -2641,11 +2240,9 @@ mod tests {
 
     #[test]
     fn failed_decode_clears_stale_pending_direct_placements() {
-        use std::sync::Barrier;
-
         let store = ImageStore::new();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
         let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
             let entered = entered.clone();
             let release = release.clone();
@@ -2658,18 +2255,7 @@ mod tests {
 
         worker.submit(transmit_frame(66));
         entered.wait();
-        assert!(!worker.place(
-            ImagePlacement {
-                id: 66,
-                number: 0,
-                placement: 1,
-                cols: 4,
-                rows: 2,
-                unicode_placeholder: false,
-            },
-            9,
-            1,
-        ));
+        assert!(!worker.place(direct_place(66, 0, 1, 4, 2), 9, 1));
         release.wait();
         drop(worker);
 
@@ -2708,33 +2294,12 @@ mod tests {
         store.insert_image(f1, d1);
         let (f2, d2) = mk(2);
         store.insert_image(f2, d2);
-        // Mark both painted, register virtual placements for both, then touch 1 so 2 is LRU.
-        assert!(store.claim_stored_for_paint(store.snapshot().stored(1).unwrap()));
-        assert!(store.claim_stored_for_paint(store.snapshot().stored(2).unwrap()));
-        store.place_from_command(
-            ImagePlacement {
-                id: 2,
-                number: 0,
-                placement: 1,
-                cols: 2,
-                rows: 2,
-                unicode_placeholder: true,
-            },
-            0,
-            0,
-        );
-        store.place_from_command(
-            ImagePlacement {
-                id: 1,
-                number: 0,
-                placement: 1,
-                cols: 2,
-                rows: 2,
-                unicode_placeholder: true,
-            },
-            0,
-            0,
-        );
+        // Register virtual placements for both (touching 2 then 1 so 2 is LRU)
+        // and mark both painted via the real placeholder paint path.
+        store.place_from_command(virtual_place(2, 1, 2, 2), 0, 0);
+        store.place_from_command(virtual_place(1, 1, 2, 2), 0, 0);
+        let (img2_data, _) = store.claim_placeholder_if(2, 1, Some).unwrap();
+        assert!(store.claim_placeholder_if(1, 1, Some).is_some());
 
         let (f3, d3) = mk(3);
         store.insert_image(f3, d3);
@@ -2747,11 +2312,9 @@ mod tests {
             "virtual placements for LRU-evicted image 2 must be removed"
         );
         assert!(snap.stored(3).is_some(), "newly inserted image 3 survives");
-        assert_eq!(
-            store.take_retired().len(),
-            1,
-            "evicted painted image 2 is retired"
-        );
+        let (retired, _) = store.take_paint_state();
+        assert_eq!(retired.len(), 1, "evicted painted image 2 is retired");
+        assert!(Arc::ptr_eq(&retired[0], &img2_data));
     }
 
     #[test]
@@ -2761,18 +2324,7 @@ mod tests {
         store.insert_image(transmit_frame(1), decoded);
 
         for p in 1..=5 {
-            store.place_from_command(
-                ImagePlacement {
-                    id: 1,
-                    number: 0,
-                    placement: p,
-                    cols: p,
-                    rows: p,
-                    unicode_placeholder: true,
-                },
-                0,
-                0,
-            );
+            store.place_from_command(virtual_place(1, p, p, p), 0, 0);
         }
 
         let snap = store.snapshot();
@@ -2784,29 +2336,18 @@ mod tests {
     }
 
     #[test]
-    fn take_paint_state_and_claim_placeholder_if_avoid_cloning_and_track_painted() {
+    fn take_paint_state_and_claim_placeholder_if_resolve_and_track_painted() {
         let store = ImageStore::new();
         let decoded = decode(&mut red_pixel()).unwrap();
         store.insert_image(transmit_frame(10), decoded);
-        store.place_from_command(
-            ImagePlacement {
-                id: 10,
-                number: 0,
-                placement: 3,
-                cols: 8,
-                rows: 4,
-                unicode_placeholder: true,
-            },
-            0,
-            0,
-        );
+        store.place_from_command(virtual_place(10, 3, 8, 4), 0, 0);
 
         let (retired, placed) = store.take_paint_state();
         assert!(retired.is_empty());
         assert!(placed.is_empty());
 
         // Returning None from layout must not mark the image as painted.
-        let skipped = store.claim_placeholder_if(10, 3, |_, _| None::<()>);
+        let skipped = store.claim_placeholder_if(10, 3, |_| None::<()>);
         assert!(skipped.is_none());
         assert!(
             !store
@@ -2818,11 +2359,18 @@ mod tests {
         );
 
         // Returning Some claims the image and resolves unique fallback when placement_id == 0.
-        let claimed = store.claim_placeholder_if(10, 0, |stored, vp| {
-            Some((stored.width_px, stored.height_px, vp.cols, vp.rows))
-        });
-        let (data, dims) = claimed.expect("unique virtual placement should resolve");
-        assert_eq!(dims, (1, 1, 8, 4));
+        let (data, dims) = store
+            .claim_placeholder_if(10, 0, Some)
+            .expect("unique virtual placement should resolve");
+        assert_eq!(
+            dims,
+            PlaceholderDims {
+                width_px: 1,
+                height_px: 1,
+                cols: 8,
+                rows: 4,
+            }
+        );
         assert!(
             store
                 .snapshot()
@@ -2832,13 +2380,17 @@ mod tests {
                 .load(Ordering::Acquire)
         );
 
+        // Adding a second virtual placement makes placement_id == 0 ambiguous (`None`),
+        // while explicit placement ids still resolve.
+        store.place_from_command(virtual_place(10, 4, 12, 6), 0, 0);
+        assert!(store.claim_placeholder_if(10, 0, Some).is_none());
+        let (_, dims4) = store
+            .claim_placeholder_if(10, 4, Some)
+            .expect("explicit placement id 4 should still resolve");
+        assert_eq!((dims4.cols, dims4.rows), (12, 6));
+
         // Freeing the stored image now retires the painted RenderImage.
-        store.delete(&ImageDelete {
-            target: b'I',
-            id: 10,
-            number: 0,
-            placement: 0,
-        });
+        store.delete(&del(b'I', 10, 0));
         let (retired, placed) = store.take_paint_state();
         assert!(placed.is_empty());
         assert_eq!(retired.len(), 1);

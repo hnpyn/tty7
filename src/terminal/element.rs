@@ -18,8 +18,8 @@ use gpui_component::ActiveTheme as _;
 
 use super::view::{TerminalView, should_show_context_menu};
 use crate::core::config::Config;
-use tty7_core::core::kitty_graphics::{PLACEHOLDER_CHAR, placeholder_diacritic_index};
 
+mod kitty_placeholder;
 mod osc8_underline;
 
 const DIM_OPACITY: f32 = 0.66;
@@ -1947,313 +1947,45 @@ fn paint_marked(
     );
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DecodedPlaceholder {
-    image_id: u32,
-    fg_low_id: u32,
-    msb: u32,
-    placement_id: u32,
-    screen_row: isize,
-    screen_col: usize,
-    img_row: u16,
-    img_col: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PlaceholderRun {
-    image_id: u32,
-    placement_id: u32,
-    screen_row: isize,
-    screen_col: usize,
-    span_cols: usize,
-    span_rows: usize,
-    img_row: u16,
-    img_col: u16,
-}
-
-/// Decode a raw ANSI color into the 24-bit integer Kitty Unicode placeholders
-/// encode in `fg` (image id low 24 bits) and `underline_color` (placement id).
-/// Default/special colors (`Foreground`, `Background`, etc.) return `None`.
-fn ansi_color_to_kitty_id(color: AnsiColor) -> Option<u32> {
-    match color {
-        AnsiColor::Spec(Rgb { r, g, b }) => {
-            Some(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
-        }
-        AnsiColor::Indexed(i) => Some(i as u32),
-        AnsiColor::Named(named) => match named {
-            NamedColor::Black => Some(0),
-            NamedColor::Red => Some(1),
-            NamedColor::Green => Some(2),
-            NamedColor::Yellow => Some(3),
-            NamedColor::Blue => Some(4),
-            NamedColor::Magenta => Some(5),
-            NamedColor::Cyan => Some(6),
-            NamedColor::White => Some(7),
-            NamedColor::BrightBlack => Some(8),
-            NamedColor::BrightRed => Some(9),
-            NamedColor::BrightGreen => Some(10),
-            NamedColor::BrightYellow => Some(11),
-            NamedColor::BrightBlue => Some(12),
-            NamedColor::BrightMagenta => Some(13),
-            NamedColor::BrightCyan => Some(14),
-            NamedColor::BrightWhite => Some(15),
-            _ => None,
-        },
-    }
-}
-
-/// Decode a `U+10EEEE` Kitty Unicode placeholder cell from raw terminal cell
-/// attributes (before theme color resolution), honoring Kitty's same-row
-/// continuation rule when diacritics are omitted.
-fn decode_placeholder_cell(
-    cell: &Cell,
-    screen_row: isize,
-    screen_col: usize,
-    prev: Option<DecodedPlaceholder>,
-) -> Option<DecodedPlaceholder> {
-    if cell.c != PLACEHOLDER_CHAR {
-        return None;
-    }
-    let low_id = ansi_color_to_kitty_id(cell.fg)?;
-    let placement_id = cell
-        .underline_color()
-        .and_then(ansi_color_to_kitty_id)
-        .unwrap_or(0);
-
-    let mut d_row: Option<u16> = None;
-    let mut d_col: Option<u16> = None;
-    let mut d_msb: Option<u16> = None;
-    if let Some(zw) = cell.zerowidth() {
-        let mut idx = 0u8;
-        for &ch in zw {
-            if let Some(val) = placeholder_diacritic_index(ch) {
-                match idx {
-                    0 => d_row = Some(val),
-                    1 => d_col = Some(val),
-                    2 => {
-                        d_msb = Some(val);
-                        break;
-                    }
-                    _ => break,
-                }
-                idx += 1;
-            }
-        }
-    }
-
-    let cont = prev.filter(|p| {
-        p.screen_row == screen_row
-            && p.screen_col + 1 == screen_col
-            && p.fg_low_id == low_id
-            && p.placement_id == placement_id
-    });
-    let continues_prev = cont.is_some_and(|p| {
-        (d_row.is_none() || d_row == Some(p.img_row))
-            && (d_col.is_none() || p.img_col.checked_add(1) == d_col)
-    });
-    let img_row = d_row.or_else(|| cont.map(|p| p.img_row)).unwrap_or(0);
-    let img_col = match d_col {
-        Some(c) => c,
-        None => match cont {
-            Some(p) if d_row.is_none() || d_row == Some(p.img_row) => p.img_col.saturating_add(1),
-            _ => 0,
-        },
-    };
-    let msb = match d_msb {
-        Some(v) if v <= 255 => u32::from(v),
-        Some(_) => 0,
-        None if continues_prev => cont.map_or(0, |p| p.msb),
-        None => 0,
-    };
-    let image_id = low_id | (msb << 24);
-    if image_id == 0 {
-        return None;
-    }
-    Some(DecodedPlaceholder {
-        image_id,
-        fg_low_id: low_id,
-        msb,
-        placement_id,
-        screen_row,
-        screen_col,
-        img_row,
-        img_col,
-    })
-}
-
-/// Blank `RenderCell` for a `U+10EEEE` placeholder cell: suppresses the PUA
-/// glyph, combining marks, and underline metadata while preserving cell
-/// background and selection highlights.
-fn blank_placeholder_cell(
+/// Snapshot one grid cell into a [`RenderCell`], intercepting Kitty `U+10EEEE`
+/// Unicode placeholders via `placeholders` and applying pane dimming when
+/// `dim < 1.`. Returns `(cell, is_placeholder)`.
+#[allow(clippy::too_many_arguments)]
+fn build_render_cell(
+    placeholders: &mut kitty_placeholder::PlaceholderCollector,
     cell: &Cell,
     point: AlacPoint,
+    screen_pos: (isize, usize),
     palette: &[Rgb; 256],
     colors: &PaintColors,
     selection: Option<&SelectionRange>,
-) -> RenderCell {
-    let (bgc, bg_default) = resolve(cell.bg, palette, colors.fg_rgb, colors.bg_rgb);
-    let selected = selection.is_some_and(|s| s.contains(point));
-    RenderCell {
-        c: ' ',
-        bg: to_hsla(bgc),
-        draw_bg: !bg_default,
-        selected,
-        ..RenderCell::default()
-    }
+    dim: f32,
+    under: Rgba,
+) -> (RenderCell, bool) {
+    let (rc, is_placeholder) =
+        match placeholders.try_cell(cell, point, screen_pos, palette, colors, selection) {
+            Some(rc) => (rc, true),
+            None => (
+                snapshot_cell(cell, point, palette, colors, selection),
+                false,
+            ),
+        };
+    let rc = if dim < 1. {
+        dim_cell(rc, dim, under)
+    } else {
+        rc
+    };
+    (rc, is_placeholder)
 }
 
-/// Merge row-major placeholder cells into contiguous rectangular runs via a
-/// 2-pass horizontal then vertical merge (linear in the number of runs by
-/// tracking only the previous row's active runs), minimizing `paint_image`
-/// calls and preserving exact clipping around partial scrolls or occlusions.
-fn merge_placeholder_cells(cells: &[DecodedPlaceholder]) -> Vec<PlaceholderRun> {
-    if cells.is_empty() {
-        return Vec::new();
+/// Blend a painted bitmap toward `under` when the pane is dimmed; a bitmap is a
+/// single layer so its dim cannot come from the pre-blended palette.
+fn paint_image_dim(window: &mut Window, bounds: Bounds<Pixels>, dim: f32, under: Rgba) {
+    if dim < 1. {
+        let mut c: Hsla = under.into();
+        c.a = 1. - dim;
+        window.paint_quad(fill(bounds, c));
     }
-    let mut h_runs: Vec<PlaceholderRun> = Vec::new();
-    for cell in cells {
-        if let Some(last) = h_runs.last_mut()
-            && last.image_id == cell.image_id
-            && last.placement_id == cell.placement_id
-            && last.screen_row == cell.screen_row
-            && last.screen_col + last.span_cols == cell.screen_col
-            && last.img_row == cell.img_row
-            && last.img_col as usize + last.span_cols == cell.img_col as usize
-        {
-            last.span_cols += 1;
-        } else {
-            h_runs.push(PlaceholderRun {
-                image_id: cell.image_id,
-                placement_id: cell.placement_id,
-                screen_row: cell.screen_row,
-                screen_col: cell.screen_col,
-                span_cols: 1,
-                span_rows: 1,
-                img_row: cell.img_row,
-                img_col: cell.img_col,
-            });
-        }
-    }
-
-    let mut merged: Vec<PlaceholderRun> = Vec::with_capacity(h_runs.len());
-    let mut curr_row: Option<isize> = None;
-    let mut prev_row_runs: Vec<usize> = Vec::new();
-    let mut curr_row_runs: Vec<usize> = Vec::new();
-    let mut prev_cursor = 0usize;
-
-    for run in h_runs {
-        if curr_row != Some(run.screen_row) {
-            if curr_row.is_some_and(|r| r + 1 == run.screen_row) {
-                std::mem::swap(&mut prev_row_runs, &mut curr_row_runs);
-                curr_row_runs.clear();
-            } else {
-                prev_row_runs.clear();
-                curr_row_runs.clear();
-            }
-            curr_row = Some(run.screen_row);
-            prev_cursor = 0;
-        }
-
-        // Advance past previous-row runs strictly to the left of `run.screen_col`.
-        while prev_cursor < prev_row_runs.len()
-            && merged[prev_row_runs[prev_cursor]].screen_col < run.screen_col
-        {
-            prev_cursor += 1;
-        }
-
-        let matched = prev_row_runs.get(prev_cursor).copied().filter(|&idx| {
-            let r = &merged[idx];
-            r.image_id == run.image_id
-                && r.placement_id == run.placement_id
-                && r.screen_col == run.screen_col
-                && r.span_cols == run.span_cols
-                && r.screen_row + r.span_rows as isize == run.screen_row
-                && r.img_col == run.img_col
-                && r.img_row as usize + r.span_rows == run.img_row as usize
-        });
-
-        if let Some(idx) = matched {
-            merged[idx].span_rows += 1;
-            curr_row_runs.push(idx);
-            prev_cursor += 1;
-        } else {
-            let idx = merged.len();
-            merged.push(run);
-            curr_row_runs.push(idx);
-        }
-    }
-    merged
-}
-
-/// Compute the full aspect-ratio-preserving image destination bounds and the
-/// run's clipped viewport bounds for a merged [`PlaceholderRun`].
-#[allow(clippy::too_many_arguments)]
-fn placeholder_image_layout(
-    run: &PlaceholderRun,
-    width_px: u32,
-    height_px: u32,
-    vp_span: (u32, u32),
-    geom: &CellGeom,
-    round_w: f32,
-    round_h: f32,
-    viewport_bounds: Bounds<Pixels>,
-) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
-    if width_px == 0 || height_px == 0 {
-        return None;
-    }
-    let cell_w = geom.cell_width.as_f32();
-    let line_h = geom.line_height.as_f32();
-    if cell_w <= 0. || line_h <= 0. {
-        return None;
-    }
-    let (vp_cols, vp_rows) = vp_span;
-    let img_w = width_px as f32;
-    let img_h = height_px as f32;
-    let (total_cols, total_rows) = match (vp_cols > 0, vp_rows > 0) {
-        (true, true) => (vp_cols as f32, vp_rows as f32),
-        (true, false) => {
-            let c = vp_cols as f32;
-            let r = ((c * round_w) * (img_h / img_w) / round_h).ceil().max(1.);
-            (c, r)
-        }
-        (false, true) => {
-            let r = vp_rows as f32;
-            let c = ((r * round_h) * (img_w / img_h) / round_w).ceil().max(1.);
-            (c, r)
-        }
-        (false, false) => (img_w / round_w, img_h / round_h),
-    };
-    let box_w = cell_w * total_cols;
-    let box_h = line_h * total_rows;
-    let fit = (box_w / img_w).min(box_h / img_h);
-    let draw_w = img_w * fit;
-    let draw_h = img_h * fit;
-    let pad_x = (box_w - draw_w) * 0.5;
-    let pad_y = (box_h - draw_h) * 0.5;
-
-    let full_x =
-        geom.origin.x.as_f32() + cell_w * (run.screen_col as f32 - run.img_col as f32) + pad_x;
-    let full_y =
-        geom.origin.y.as_f32() + line_h * (run.screen_row as f32 - run.img_row as f32) + pad_y;
-    let image_bounds = Bounds {
-        origin: point(px(full_x), px(full_y)),
-        size: size(px(draw_w), px(draw_h)),
-    };
-    let run_bounds = Bounds {
-        origin: point(
-            px(geom.origin.x.as_f32() + cell_w * run.screen_col as f32),
-            px(geom.origin.y.as_f32() + line_h * run.screen_row as f32),
-        ),
-        size: size(
-            px(cell_w * run.span_cols as f32),
-            px(line_h * run.span_rows as f32),
-        ),
-    };
-    let clip_bounds = run_bounds.intersect(&viewport_bounds);
-    if clip_bounds.is_empty() {
-        return None;
-    }
-    Some((image_bounds, clip_bounds))
 }
 
 #[derive(Clone)]
@@ -2270,7 +2002,7 @@ pub(super) struct GridSnapshot {
     history_size: usize,
     /// Merged `U+10EEEE` Unicode placeholder rects visible in this frame.
     /// Empty (zero allocation) on ordinary text frames.
-    placeholder_runs: Vec<PlaceholderRun>,
+    placeholder_runs: Vec<kitty_placeholder::PlaceholderRun>,
 }
 
 impl GridSnapshot {
@@ -2316,7 +2048,7 @@ impl TerminalElement {
         let mut any_selected = false;
         let display_offset;
         let history_size;
-        let mut placeholder_cells: Vec<DecodedPlaceholder> = Vec::new();
+        let mut placeholders = kitty_placeholder::PlaceholderCollector::default();
         let prompt_shape = self.prompt_cursor_shape(cx);
         {
             let mut palette = self.view.read(cx).terminal.palette;
@@ -2358,19 +2090,12 @@ impl TerminalElement {
             let cur = content.cursor;
             let cursor_row = cur.point.line.0 + display_offset;
             let cursor_hidden = matches!(cur.shape, CursorShape::Hidden);
-            // TUIs that hide the hardware cursor (Kimi CLI, Ink apps) draw
-            // their own caret as a reverse-video cell and park the real
-            // cursor wherever the frame's last write ended, which strands
-            // the IME candidate window there (#275). A lone short inverse
-            // run on the cursor's row is that fake caret; collect runs so
-            // the IME anchor can snap to it.
             // Scan the fractional-scroll top sliver (`screen_row = -1`) before
-            // the main viewport so `placeholder_cells` stays in strict
-            // row-major order (`-1, 0, 1, ...`) and merges seamlessly with row 0.
+            // the main viewport so collected placeholders stay in strict
+            // row-major order (`-1, 0, 1, ...`) and merge seamlessly with row 0.
             if want_sliver && (display_offset as usize) < term.grid().history_size() {
                 let line = AlacLine(-display_offset - 1);
                 let mut row_buf = vec![RenderCell::default(); cols];
-                let mut prev_sliver_placeholder: Option<DecodedPlaceholder> = None;
                 for (col, slot) in row_buf
                     .iter_mut()
                     .enumerate()
@@ -2378,35 +2103,31 @@ impl TerminalElement {
                 {
                     let point = AlacPoint::new(line, AlacColumn(col));
                     let grid_cell = &term.grid()[line][AlacColumn(col)];
-                    let mut rc = if grid_cell.c == PLACEHOLDER_CHAR {
-                        let decoded =
-                            decode_placeholder_cell(grid_cell, -1, col, prev_sliver_placeholder);
-                        prev_sliver_placeholder = decoded;
-                        if let Some(ph) = decoded {
-                            placeholder_cells.push(ph);
-                        }
-                        blank_placeholder_cell(
-                            grid_cell,
-                            point,
-                            &palette,
-                            colors,
-                            selection.as_ref(),
-                        )
-                    } else {
-                        prev_sliver_placeholder = None;
-                        snapshot_cell(grid_cell, point, &palette, colors, selection.as_ref())
-                    };
-                    if dim < 1. {
-                        rc = dim_cell(rc, dim, under);
-                    }
+                    let (rc, _) = build_render_cell(
+                        &mut placeholders,
+                        grid_cell,
+                        point,
+                        (-1, col),
+                        &palette,
+                        colors,
+                        selection.as_ref(),
+                        dim,
+                        under,
+                    );
                     any_selected |= rc.selected;
                     *slot = rc;
                 }
                 sliver = Some(row_buf);
             }
 
+            // TUIs that hide the hardware cursor (Kimi CLI, Ink apps) draw
+            // their own caret as a reverse-video cell and park the real
+            // cursor wherever the frame's last write ended, which strands
+            // the IME candidate window there (#275). A lone short inverse
+            // run on the cursor's row is that fake caret; collect runs so
+            // the IME anchor can snap to it.
             let mut inverse_runs: Vec<(usize, usize)> = Vec::new();
-            let mut prev_placeholder: Option<DecodedPlaceholder> = None;
+            placeholders.reset_continuation();
 
             for cell in content.display_iter {
                 let row = cell.point.line.0 + display_offset;
@@ -2414,30 +2135,21 @@ impl TerminalElement {
                 if row < 0 || row as usize >= rows || col >= cols {
                     continue;
                 }
-                if cell.cell.c == PLACEHOLDER_CHAR {
-                    let decoded =
-                        decode_placeholder_cell(cell.cell, row as isize, col, prev_placeholder);
-                    prev_placeholder = decoded;
-                    if let Some(ph) = decoded {
-                        placeholder_cells.push(ph);
-                    }
-                    let rc = blank_placeholder_cell(
-                        cell.cell,
-                        cell.point,
-                        &palette,
-                        colors,
-                        selection.as_ref(),
-                    );
-                    any_selected |= rc.selected;
-                    buf[row as usize * cols + col] = if dim < 1. {
-                        dim_cell(rc, dim, under)
-                    } else {
-                        rc
-                    };
-                    continue;
-                }
-                prev_placeholder = None;
-                if cursor_hidden
+                let (rc, is_placeholder) = build_render_cell(
+                    &mut placeholders,
+                    cell.cell,
+                    cell.point,
+                    (row as isize, col),
+                    &palette,
+                    colors,
+                    selection.as_ref(),
+                    dim,
+                    under,
+                );
+                any_selected |= rc.selected;
+                buf[row as usize * cols + col] = rc;
+                if !is_placeholder
+                    && cursor_hidden
                     && row == cursor_row
                     && cell.cell.flags.contains(Flags::INVERSE)
                     && !cell
@@ -2450,13 +2162,6 @@ impl TerminalElement {
                         _ => inverse_runs.push((col, 1)),
                     }
                 }
-                let rc = snapshot_cell(cell.cell, cell.point, &palette, colors, selection.as_ref());
-                any_selected |= rc.selected;
-                buf[row as usize * cols + col] = if dim < 1. {
-                    dim_cell(rc, dim, under)
-                } else {
-                    rc
-                };
             }
 
             let row = cursor_row;
@@ -2485,11 +2190,7 @@ impl TerminalElement {
         let (any_match, any_current) =
             self.flag_search_matches(buf, rows, cols, display_offset, cx);
         self.flag_hovered_link(buf, rows, cols, display_offset, cx);
-        let placeholder_runs = if placeholder_cells.is_empty() {
-            Vec::new()
-        } else {
-            merge_placeholder_cells(&placeholder_cells)
-        };
+        let placeholder_runs = placeholders.finish();
         Some(GridSnapshot {
             cursor,
             sliver,
@@ -3016,7 +2717,6 @@ impl Element for TerminalElement {
             // ~1:1 on the framebuffer — sharp, and the right size — instead of
             // upscaling a half-resolution one. Deriving here, not at placement,
             // keeps it correct across font-size / zoom / display-scale changes.
-            let scale = window.scale_factor();
             let scale = if scale.is_finite() && scale > 0. {
                 scale
             } else {
@@ -3051,36 +2751,25 @@ impl Element for TerminalElement {
                     size: size(geom.cell_width * span_cols, geom.line_height * span_rows),
                 };
                 let _ = window.paint_image(bounds, Corners::default(), img.data.clone(), 0, false);
-                // A bitmap is a single layer, so its dim cannot come from the
-                // pre-blended palette; blend the image itself toward the under
-                // the same way the surrounding cells are blended.
-                if dim < 1. {
-                    let mut c: Hsla = under.into();
-                    c.a = 1. - dim;
-                    window.paint_quad(fill(bounds, c));
-                }
+                paint_image_dim(window, bounds, dim, under);
             }
             // Kitty Unicode placeholder runs (`U=1` virtual placements). Each
             // merged run paints the full aspect-ratio-fitted image clipped to
             // the run's visible cell rectangle so partial scrolling and
             // occluding TUI popups clip cleanly.
             for run in &snap.placeholder_runs {
-                let Some((data, (image_bounds, clip_bounds))) = image_store.claim_placeholder_if(
-                    run.image_id,
-                    run.placement_id,
-                    |stored, vp| {
-                        placeholder_image_layout(
+                let Some((data, (image_bounds, clip_bounds))) =
+                    image_store.claim_placeholder_if(run.image_id, run.placement_id, |dims| {
+                        kitty_placeholder::placeholder_image_layout(
                             run,
-                            stored.width_px,
-                            stored.height_px,
-                            (vp.cols, vp.rows),
+                            (dims.width_px, dims.height_px),
+                            (dims.cols, dims.rows),
                             &geom,
-                            round_w,
-                            round_h,
+                            (round_w, round_h),
                             bounds,
                         )
-                    },
-                ) else {
+                    })
+                else {
                     continue;
                 };
                 window.with_content_mask(
@@ -3090,11 +2779,7 @@ impl Element for TerminalElement {
                     |window| {
                         let _ =
                             window.paint_image(image_bounds, Corners::default(), data, 0, false);
-                        if dim < 1. {
-                            let mut c: Hsla = under.into();
-                            c.a = 1. - dim;
-                            window.paint_quad(fill(image_bounds, c));
-                        }
+                        paint_image_dim(window, image_bounds, dim, under);
                     },
                 );
             }
@@ -5836,421 +5521,8 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_cell_decoding_covers_colors_diacritics_and_continuation() {
-        use tty7_core::core::kitty_graphics::PLACEHOLDER_DIACRITICS;
-
-        let mk_cell = |fg: AnsiColor, ul: Option<AnsiColor>, marks: &[char]| {
-            let mut c = Cell {
-                c: PLACEHOLDER_CHAR,
-                fg,
-                ..Cell::default()
-            };
-            c.set_underline_color(ul);
-            for &m in marks {
-                c.push_zerowidth(m);
-            }
-            c
-        };
-
-        // 24-bit RGB fg + RGB underline color + 2 diacritics (row=2, col=5).
-        let c1 = mk_cell(
-            AnsiColor::Spec(Rgb {
-                r: 0x12,
-                g: 0x34,
-                b: 0x56,
-            }),
-            Some(AnsiColor::Spec(Rgb {
-                r: 0x00,
-                g: 0x01,
-                b: 0x02,
-            })),
-            &[PLACEHOLDER_DIACRITICS[2], PLACEHOLDER_DIACRITICS[5]],
-        );
-        let d1 = decode_placeholder_cell(&c1, 4, 10, None).unwrap();
-        assert_eq!(d1.image_id, 0x12_3456);
-        assert_eq!(d1.placement_id, 0x00_0102);
-        assert_eq!((d1.img_row, d1.img_col), (2, 5));
-
-        // 0-diacritic continuation cell immediately to the right inherits row and col+1.
-        let c2 = mk_cell(
-            AnsiColor::Spec(Rgb {
-                r: 0x12,
-                g: 0x34,
-                b: 0x56,
-            }),
-            Some(AnsiColor::Spec(Rgb {
-                r: 0x00,
-                g: 0x01,
-                b: 0x02,
-            })),
-            &[],
-        );
-        let d2 = decode_placeholder_cell(&c2, 4, 11, Some(d1)).unwrap();
-        assert_eq!(d2.image_id, 0x12_3456);
-        assert_eq!(d2.placement_id, 0x00_0102);
-        assert_eq!((d2.img_row, d2.img_col), (2, 6));
-
-        // 3rd diacritic carries the MSB byte (bits 24..31), plus indexed/named colors.
-        let c3 = mk_cell(
-            AnsiColor::Indexed(7),
-            Some(AnsiColor::Named(NamedColor::BrightRed)),
-            &[
-                PLACEHOLDER_DIACRITICS[0],
-                PLACEHOLDER_DIACRITICS[1],
-                PLACEHOLDER_DIACRITICS[0x0A],
-            ],
-        );
-        let d3 = decode_placeholder_cell(&c3, 1, 0, None).unwrap();
-        assert_eq!(d3.image_id, 0x0A00_0007);
-        assert_eq!(d3.placement_id, 9);
-        assert_eq!((d3.img_row, d3.img_col), (0, 1));
-
-        // Continuation right after 3-diacritic cell inherits MSB too.
-        let c4 = mk_cell(
-            AnsiColor::Indexed(7),
-            Some(AnsiColor::Named(NamedColor::BrightRed)),
-            &[],
-        );
-        let d4 = decode_placeholder_cell(&c4, 1, 1, Some(d3)).unwrap();
-        assert_eq!(d4.image_id, 0x0A00_0007);
-        assert_eq!((d4.img_row, d4.img_col), (0, 2));
-
-        // 1-diacritic row change must NOT inherit MSB (starts a new row at col 0).
-        let c_row_jump = mk_cell(
-            AnsiColor::Indexed(7),
-            Some(AnsiColor::Named(NamedColor::BrightRed)),
-            &[PLACEHOLDER_DIACRITICS[3]],
-        );
-        let d_row_jump = decode_placeholder_cell(&c_row_jump, 1, 2, Some(d4)).unwrap();
-        assert_eq!(d_row_jump.image_id, 7);
-        assert_eq!((d_row_jump.img_row, d_row_jump.img_col), (3, 0));
-
-        // 2-diacritic non-contiguous col jump must NOT inherit MSB.
-        let c_col_jump = mk_cell(
-            AnsiColor::Indexed(7),
-            Some(AnsiColor::Named(NamedColor::BrightRed)),
-            &[PLACEHOLDER_DIACRITICS[0], PLACEHOLDER_DIACRITICS[9]],
-        );
-        let d_col_jump = decode_placeholder_cell(&c_col_jump, 1, 2, Some(d4)).unwrap();
-        assert_eq!(d_col_jump.image_id, 7);
-        assert_eq!((d_col_jump.img_row, d_col_jump.img_col), (0, 9));
-
-        // 3rd diacritic > 255 yields MSB = 0 and must NOT inherit `cont.msb`.
-        let c_msb_oob = mk_cell(
-            AnsiColor::Indexed(7),
-            Some(AnsiColor::Named(NamedColor::BrightRed)),
-            &[
-                PLACEHOLDER_DIACRITICS[0],
-                PLACEHOLDER_DIACRITICS[3],
-                PLACEHOLDER_DIACRITICS[260],
-            ],
-        );
-        let d_msb_oob = decode_placeholder_cell(&c_msb_oob, 1, 2, Some(d4)).unwrap();
-        assert_eq!(d_msb_oob.image_id, 7);
-        assert_eq!((d_msb_oob.img_row, d_msb_oob.img_col), (0, 3));
-
-        // Column gap or row wrap must NOT continue from previous placeholder.
-        let d_gap = decode_placeholder_cell(&c4, 1, 3, Some(d4)).unwrap();
-        assert_eq!((d_gap.image_id, d_gap.img_row, d_gap.img_col), (7, 0, 0));
-        let d_wrap = decode_placeholder_cell(&c4, 2, 0, Some(d4)).unwrap();
-        assert_eq!((d_wrap.image_id, d_wrap.img_row, d_wrap.img_col), (7, 0, 0));
-
-        // Non-Kitty diacritic in `zerowidth` is skipped cleanly.
-        let c_non_kitty = mk_cell(
-            AnsiColor::Indexed(7),
-            None,
-            &[
-                '\u{0301}',
-                PLACEHOLDER_DIACRITICS[4],
-                '\u{0308}',
-                PLACEHOLDER_DIACRITICS[6],
-            ],
-        );
-        let d_non_kitty = decode_placeholder_cell(&c_non_kitty, 0, 0, None).unwrap();
-        assert_eq!((d_non_kitty.img_row, d_non_kitty.img_col), (4, 6));
-
-        // Default foreground (even with a 3rd diacritic) returns None.
-        let c0 = mk_cell(
-            AnsiColor::Named(NamedColor::Foreground),
-            None,
-            &[
-                PLACEHOLDER_DIACRITICS[0],
-                PLACEHOLDER_DIACRITICS[0],
-                PLACEHOLDER_DIACRITICS[1],
-            ],
-        );
-        assert_eq!(decode_placeholder_cell(&c0, 0, 0, None), None);
-    }
-
-    #[test]
-    fn placeholder_rect_merging_handles_full_scrolled_sliver_and_occluded_grids() {
-        let mk = |sr: isize, sc: usize, ir: u16, ic: u16| DecodedPlaceholder {
-            image_id: 42,
-            fg_low_id: 42,
-            msb: 0,
-            placement_id: 1,
-            screen_row: sr,
-            screen_col: sc,
-            img_row: ir,
-            img_col: ic,
-        };
-
-        // (1) Full 4x3 rectangle merges to a single run.
-        let mut full = Vec::new();
-        for r in 0..3 {
-            for c in 0..4 {
-                full.push(mk((r + 2) as isize, c + 5, r as u16, c as u16));
-            }
-        }
-        assert_eq!(
-            merge_placeholder_cells(&full),
-            vec![PlaceholderRun {
-                image_id: 42,
-                placement_id: 1,
-                screen_row: 2,
-                screen_col: 5,
-                span_cols: 4,
-                span_rows: 3,
-                img_row: 0,
-                img_col: 0,
-            }]
-        );
-
-        // (2) Partially scrolled off top + sliver row (`screen_row = -1`) merges cleanly with row 0.
-        let mut scrolled = Vec::new();
-        for r in -1..2isize {
-            for c in 0..4 {
-                scrolled.push(mk(r, c, (r + 2) as u16, c as u16));
-            }
-        }
-        assert_eq!(
-            merge_placeholder_cells(&scrolled),
-            vec![PlaceholderRun {
-                image_id: 42,
-                placement_id: 1,
-                screen_row: -1,
-                screen_col: 0,
-                span_cols: 4,
-                span_rows: 3,
-                img_row: 1,
-                img_col: 0,
-            }]
-        );
-
-        // (3) Center 2x1 popup occluding a 6x3 image splits into 4 clean rects:
-        // top strip, left & right strips on middle row, bottom strip.
-        let mut occluded = Vec::new();
-        for r in 0..3 {
-            for c in 0..6 {
-                if r == 1 && (2..4).contains(&c) {
-                    continue;
-                }
-                occluded.push(mk(r as isize, c, r as u16, c as u16));
-            }
-        }
-        let runs = merge_placeholder_cells(&occluded);
-        assert_eq!(runs.len(), 4);
-        assert_eq!(
-            (
-                runs[0].screen_row,
-                runs[0].screen_col,
-                runs[0].span_cols,
-                runs[0].span_rows
-            ),
-            (0, 0, 6, 1)
-        );
-        assert_eq!(
-            (
-                runs[1].screen_row,
-                runs[1].screen_col,
-                runs[1].span_cols,
-                runs[1].span_rows
-            ),
-            (1, 0, 2, 1)
-        );
-        assert_eq!(
-            (
-                runs[2].screen_row,
-                runs[2].screen_col,
-                runs[2].span_cols,
-                runs[2].span_rows
-            ),
-            (1, 4, 2, 1)
-        );
-        assert_eq!(
-            (
-                runs[3].screen_row,
-                runs[3].screen_col,
-                runs[3].span_cols,
-                runs[3].span_rows
-            ),
-            (2, 0, 6, 1)
-        );
-    }
-
-    #[test]
-    fn placeholder_cell_renders_blank_without_tofu_or_underline() {
-        use tty7_core::core::kitty_graphics::PLACEHOLDER_DIACRITICS;
-
-        let mut cell = Cell {
-            c: PLACEHOLDER_CHAR,
-            fg: AnsiColor::Spec(Rgb { r: 0, g: 0, b: 42 }),
-            flags: Flags::UNDERLINE | Flags::STRIKEOUT,
-            ..Cell::default()
-        };
-        cell.set_underline_color(Some(AnsiColor::Spec(Rgb { r: 0, g: 0, b: 1 })));
-        cell.push_zerowidth(PLACEHOLDER_DIACRITICS[0]);
-        cell.push_zerowidth(PLACEHOLDER_DIACRITICS[0]);
-
-        let palette = [Rgb { r: 0, g: 0, b: 0 }; 256];
-        let colors = PaintColors {
-            default_fg: Hsla::white(),
-            default_bg: Hsla::black(),
-            caret: Hsla::white(),
-            selection_bg: Hsla::blue(),
-            match_bg: Hsla::green(),
-            current_match_bg: Hsla::red(),
-            fg_rgb: Rgb {
-                r: 255,
-                g: 255,
-                b: 255,
-            },
-            bg_rgb: Rgb { r: 0, g: 0, b: 0 },
-            legible_dim: false,
-        };
-        let rc = blank_placeholder_cell(
-            &cell,
-            AlacPoint::new(AlacLine(0), AlacColumn(0)),
-            &palette,
-            &colors,
-            None,
-        );
-        assert_eq!(rc.c, ' ');
-        assert!(rc.marks.is_none());
-        assert_eq!(rc.underline, UnderlineKind::None);
-        assert_eq!(rc.underline_color, None);
-        assert!(!rc.strikeout);
-        assert!(!rc.draw_bg);
-    }
-
-    #[test]
-    fn placeholder_image_layout_preserves_aspect_ratio_and_offsets_scrolled_runs() {
-        let geom = CellGeom {
-            origin: point(px(10.), px(20.)),
-            cell_width: px(10.),
-            line_height: px(20.),
-            cols: 40,
-            rows: 20,
-        };
-        let viewport = Bounds {
-            origin: point(px(10.), px(20.)),
-            size: size(px(400.), px(400.)),
-        };
-        // Image is 200x100 (2:1 aspect), placed in a 10x5 cell box = 100x100 logical px.
-        // Aspect-ratio fit inside 100x100 gives draw_w=100, draw_h=50, vertically centered (+25px).
-        // Run starts at screen_row=0 showing img_row=2..5 (scrolled up by 2 rows = -40px).
-        let run = PlaceholderRun {
-            image_id: 7,
-            placement_id: 1,
-            screen_row: 0,
-            screen_col: 3,
-            span_cols: 10,
-            span_rows: 3,
-            img_row: 2,
-            img_col: 0,
-        };
-        let (img_bounds, clip_bounds) =
-            placeholder_image_layout(&run, 200, 100, (10, 5), &geom, 10., 20., viewport).unwrap();
-
-        assert_eq!(img_bounds.size.width, px(100.));
-        assert_eq!(img_bounds.size.height, px(50.));
-        // full_x = 10 + 10*(3 - 0) + 0 = 40
-        // full_y = 20 + 20*(0 - 2) + 25 = 5
-        assert_eq!(img_bounds.origin.x, px(40.));
-        assert_eq!(img_bounds.origin.y, px(5.));
-        // Clip covers only screen cols 3..13, rows 0..3 -> x=40..140, y=20..80.
-        assert_eq!(clip_bounds.origin, point(px(40.), px(20.)));
-        assert_eq!(clip_bounds.size, size(px(100.), px(60.)));
-
-        // cols-only (`r=0`): 10 cols * 10px = 100px wide, 2:1 image => 50px tall => ceil(50/20) = 3 rows.
-        let full_run = PlaceholderRun {
-            screen_row: 0,
-            screen_col: 0,
-            span_cols: 10,
-            span_rows: 3,
-            img_row: 0,
-            img_col: 0,
-            ..run
-        };
-        let (b, _) =
-            placeholder_image_layout(&full_run, 200, 100, (10, 0), &geom, 10., 20., viewport)
-                .unwrap();
-        assert_eq!(b.size, size(px(100.), px(50.)));
-        // Vertically centered inside 3 rows (60px): pad_y = 5px -> origin.y = 25.
-        assert_eq!(b.origin.y, px(25.));
-
-        // rows-only (`c=0`): 2 rows * 20px = 40px tall, 2:1 image => 80px wide => ceil(80/10) = 8 cols.
-        let (b, _) =
-            placeholder_image_layout(&full_run, 200, 100, (0, 2), &geom, 10., 20., viewport)
-                .unwrap();
-        assert_eq!(b.size, size(px(80.), px(40.)));
-        assert_eq!(b.origin, point(px(10.), px(20.)));
-
-        // 0/0 with a tiny `< 1 cell` image (4x4 px) at HiDPI scale=2.0 (round_w=20, round_h=40):
-        // renders at 1:1 device pixels (2x2 logical px), NOT upscaled to fill a cell.
-        let (b, _) =
-            placeholder_image_layout(&full_run, 4, 4, (0, 0), &geom, 20., 40., viewport).unwrap();
-        assert_eq!(b.size, size(px(2.), px(2.)));
-        assert_eq!(b.origin, point(px(10.), px(20.)));
-
-        // Sliver run (`screen_row = -1`, `geom.origin.y = 30` with `frac = 0.5`):
-        // clips cleanly at `viewport.origin.y = 20`.
-        let sliver_geom = CellGeom {
-            origin: point(px(10.), px(30.)),
-            ..geom
-        };
-        let sliver_run = PlaceholderRun {
-            screen_row: -1,
-            screen_col: 0,
-            span_cols: 4,
-            span_rows: 2,
-            img_row: 0,
-            img_col: 0,
-            ..run
-        };
-        let (_, sliver_clip) = placeholder_image_layout(
-            &sliver_run,
-            40,
-            40,
-            (4, 2),
-            &sliver_geom,
-            10.,
-            20.,
-            viewport,
-        )
-        .unwrap();
-        assert_eq!(sliver_clip.origin, point(px(10.), px(20.)));
-        assert_eq!(sliver_clip.size, size(px(40.), px(30.)));
-
-        // Run fully outside viewport returns None.
-        let off_run = PlaceholderRun {
-            screen_row: 25,
-            screen_col: 0,
-            span_cols: 4,
-            span_rows: 2,
-            img_row: 0,
-            img_col: 0,
-            ..run
-        };
-        assert_eq!(
-            placeholder_image_layout(&off_run, 40, 40, (4, 2), &geom, 10., 20., viewport),
-            None
-        );
-    }
-
-    #[test]
-    fn blank_placeholder_cell_dims_background_when_pane_is_dimmed() {
-        use tty7_core::core::kitty_graphics::PLACEHOLDER_DIACRITICS;
+    fn placeholder_cell_dims_background_and_collects_run_through_build_render_cell() {
+        use tty7_core::core::kitty_graphics::{PLACEHOLDER_CHAR, PLACEHOLDER_DIACRITICS};
 
         let mut cell = Cell {
             c: PLACEHOLDER_CHAR,
@@ -6275,18 +5547,19 @@ mod tests {
             b: 40. / 255.,
             a: 1.,
         };
-        let dim = 0.5;
-        let rc = dim_cell(
-            blank_placeholder_cell(
-                &cell,
-                AlacPoint::new(AlacLine(0), AlacColumn(0)),
-                &palette,
-                &colors,
-                None,
-            ),
-            dim,
+        let mut placeholders = kitty_placeholder::PlaceholderCollector::default();
+        let (rc, is_placeholder) = build_render_cell(
+            &mut placeholders,
+            &cell,
+            AlacPoint::new(AlacLine(0), AlacColumn(0)),
+            (0, 0),
+            &palette,
+            &colors,
+            None,
+            0.5,
             under,
         );
+        assert!(is_placeholder);
         assert_eq!(rc.c, ' ');
         assert!(rc.marks.is_none());
         assert_eq!(rc.underline, UnderlineKind::None);
@@ -6298,5 +5571,9 @@ mod tests {
         assert!((bg.g - (0.5 * 100. + 0.5 * 30.) / 255.).abs() < 1e-3);
         assert!((bg.b - (0.5 * 50. + 0.5 * 40.) / 255.).abs() < 1e-3);
         assert_eq!(bg.a, 1.0);
+
+        let runs = placeholders.finish();
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].image_id, runs[0].placement_id), (42, 1));
     }
 }

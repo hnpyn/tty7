@@ -1957,11 +1957,43 @@ mod tests {
             DaemonMsg::Size(SIZE),
             DaemonMsg::Snapshot(vec![1, 2, 3, 0, 255]),
             DaemonMsg::Output((0u8..=255).collect()),
-            DaemonMsg::Image(vec![10, 20, 30, 40]),
-            DaemonMsg::PlaceImage(vec![
-                1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 1,
-            ]),
-            DaemonMsg::DeleteImage(vec![b'i', 7, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0]),
+            DaemonMsg::Image(
+                crate::core::kitty_graphics::Image {
+                    id: 7,
+                    number: 0,
+                    placement: 1,
+                    width: 1,
+                    height: 1,
+                    cols: 2,
+                    rows: 1,
+                    data: vec![0x10, 0x20, 0x30, 0xff],
+                    format: crate::core::kitty_graphics::WireFormat::Rgba,
+                    compressed: false,
+                    display: true,
+                    unicode_placeholder: false,
+                }
+                .encode_frame(),
+            ),
+            DaemonMsg::PlaceImage(
+                crate::core::kitty_graphics::ImagePlacement {
+                    id: 1,
+                    number: 2,
+                    placement: 3,
+                    cols: 4,
+                    rows: 5,
+                    unicode_placeholder: true,
+                }
+                .encode(),
+            ),
+            DaemonMsg::DeleteImage(
+                crate::core::kitty_graphics::ImageDelete {
+                    target: b'i',
+                    id: 7,
+                    number: 9,
+                    placement: 2,
+                }
+                .encode(),
+            ),
             DaemonMsg::Cwd(PathBuf::from("/home/u/dev")),
             DaemonMsg::Prompt {
                 active: true,

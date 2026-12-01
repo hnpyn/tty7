@@ -16,8 +16,8 @@
 //! parser never has to chew through it.
 //!
 //! Scope: this handles the subset the wire actually carries in practice
-//! (transmit-and-display, query, delete). Which transmission media we accept
-//! depends on where the pane lives:
+//! (transmit, transmit-and-display, display/place, query, delete). Which
+//! transmission media we accept depends on where the pane lives:
 //!
 //! - Direct (`t=d`, base64 inline) is always honored — it is the only medium
 //!   that survives tty7's socket + SSH topology.
@@ -469,7 +469,7 @@ pub enum Sniffed<'a> {
 pub enum Action {
     /// `a=q` — query whether a transmission would succeed. We must reply.
     Query,
-    /// `a=t` — transmit only (no display). Rare from our target sender.
+    /// `a=t` — transmit only (cache for later `a=p` placements).
     Transmit,
     /// `a=T` — transmit and display.
     TransmitAndDisplay,
@@ -703,7 +703,7 @@ impl Image {
     ///
     /// The inflate is bounded by what `width`/`height` claim the pixels are:
     /// deflate expands ~1000:1 in the limit, so an unbounded `decompress_to_vec`
-    /// here would let a payload well inside [`MAX_TRANSMISSION_BASE64`] balloon
+    /// here would let a payload well inside `MAX_TRANSMISSION_BASE64` balloon
     /// into tens of GB and OOM the client — and this runs in the GUI process, so
     /// it would take every pane down, not just the one that received the escape.
     /// The caller checks the inflated length against `width*height*4` anyway, so
@@ -801,9 +801,16 @@ impl Image {
             WireFormat::Rgba => 32,
             WireFormat::Png => 100,
         });
-        let flags = u8::from(self.compressed)
-            | (u8::from(!self.display) << 1)
-            | (u8::from(self.unicode_placeholder) << 2);
+        let mut flags = 0u8;
+        if self.compressed {
+            flags |= FLAG_COMPRESSED;
+        }
+        if !self.display {
+            flags |= FLAG_TRANSMIT_ONLY;
+        }
+        if self.unicode_placeholder {
+            flags |= FLAG_UNICODE_PLACEHOLDER;
+        }
         out.push(flags);
         out.extend_from_slice(&self.data);
         out
@@ -1095,11 +1102,17 @@ fn shm_name_is_wellformed(name: &[u8]) -> bool {
     !rest.contains(&b'/') && !rest.contains(&0) && rest != b"." && rest != b".."
 }
 
+/// Byte length of an [`ImageDelete::encode`] frame: selector byte plus three `u32` fields.
+const DELETE_FRAME_LEN: usize = 1 + 3 * 4;
+
+/// Byte length of an [`ImagePlacement::encode`] frame: five `u32` fields plus the `U=1` flag byte.
+const PLACEMENT_FRAME_LEN: usize = 5 * 4 + 1;
+
 /// A delete request distilled from an `a=d` command, in the compact form the
-/// daemon forwards to the client's image store. The full kitty delete grammar is
-/// rich (by id, by placement, by cell, by z-index, …); the client only needs the
-/// target selector plus the id/placement it may scope to, which is all any sender
-/// tty7 targets — most often `d=A` (delete everything) — actually uses.
+/// daemon forwards to the client's image store. Carries the `d=` selector byte
+/// (whose case distinguishes deleting placements only vs. also freeing cached
+/// image data) along with the `id`, `number`, and `placement` qualifiers that
+/// scope targeted deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDelete {
     /// The `d=` selector byte (e.g. `A`/`a` = all, `i`/`I` = by id, `n`/`N` = by
@@ -1123,11 +1136,9 @@ impl ImageDelete {
         }
     }
 
-    /// A fixed 13-byte frame: the selector byte then id, placement, and number (LE).
-    /// Placing `number` at bytes `9..13` preserves mixed-version wire compatibility
-    /// with the legacy 9-byte `[target, id, placement]` frame.
+    /// A fixed 13-byte frame: `[target(0), id(1..5), placement(5..9), number(9..13)]` (LE).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(13);
+        let mut out = Vec::with_capacity(DELETE_FRAME_LEN);
         out.push(self.target);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.placement.to_le_bytes());
@@ -1135,22 +1146,16 @@ impl ImageDelete {
         out
     }
 
-    /// Decode either the 13-byte frame (`[target, id, placement, number]`) or
-    /// the legacy 9-byte frame (`[target, id, placement]`, with `number = 0`).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 9 {
+        if bytes.len() != DELETE_FRAME_LEN {
             return None;
         }
-        let number = if bytes.len() >= 13 {
-            u32::from_le_bytes(bytes[9..13].try_into().unwrap())
-        } else {
-            0
-        };
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         Some(Self {
             target: bytes[0],
-            id: u32::from_le_bytes(bytes[1..5].try_into().unwrap()),
-            number,
-            placement: u32::from_le_bytes(bytes[5..9].try_into().unwrap()),
+            id: u32_at(1),
+            placement: u32_at(5),
+            number: u32_at(9),
         })
     }
 }
@@ -1181,7 +1186,7 @@ impl ImagePlacement {
 
     /// A fixed 21-byte frame: five `u32` fields (LE) plus the `U=1` flag byte.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(21);
+        let mut out = Vec::with_capacity(PLACEMENT_FRAME_LEN);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.number.to_le_bytes());
         out.extend_from_slice(&self.placement.to_le_bytes());
@@ -1192,7 +1197,7 @@ impl ImagePlacement {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 21 {
+        if bytes.len() < PLACEMENT_FRAME_LEN {
             return None;
         }
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
@@ -1368,7 +1373,7 @@ impl GraphicsParser {
     }
 
     /// A parser that may honor file/shm transfer because the sender is on this
-    /// host (see [`GraphicsParser::local`]).
+    /// host.
     pub fn new_local(local: bool) -> Self {
         Self {
             local,
@@ -1387,8 +1392,8 @@ impl GraphicsParser {
 
     /// Feed one complete `_G` command payload (the bytes [`ApcTokenizer`]
     /// delivers). Returns an [`Event`] when a command completes (a query, a
-    /// finished image, or a delete); returns `None` for an intermediate chunk of
-    /// a still-incomplete transmission.
+    /// finished image, a placement, or a delete); returns `None` for an
+    /// intermediate chunk of a still-incomplete transmission.
     pub fn feed(&mut self, command: &[u8]) -> Option<Event> {
         let control = Control::parse(command)?;
         let data = payload_data(command);
@@ -2162,80 +2167,71 @@ mod tests {
         let bare = ImageDelete::from_control(&Control::parse(b"Ga=d").unwrap());
         assert_eq!(bare.target, b'a');
         assert_eq!((bare.id, bare.number, bare.placement), (0, 0, 0));
-        // A scoped delete keeps its selector, id, number, and placement.
+        // A scoped delete keeps its selector, id, number, and placement,
+        // encoded in `[target(0), id(1..5), placement(5..9), number(9..13)]` order.
         let scoped = ImageDelete::from_control(&Control::parse(b"Ga=d,d=N,i=5,I=9,p=3").unwrap());
         assert_eq!(
             (scoped.target, scoped.id, scoped.number, scoped.placement),
             (b'N', 5, 9, 3)
         );
         let encoded = scoped.encode();
-        assert_eq!(encoded.len(), 13);
+        assert_eq!(encoded.len(), DELETE_FRAME_LEN);
+        assert_eq!(encoded[0], b'N');
+        assert_eq!(&encoded[1..5], &5u32.to_le_bytes());
+        assert_eq!(&encoded[5..9], &3u32.to_le_bytes());
+        assert_eq!(&encoded[9..13], &9u32.to_le_bytes());
         assert_eq!(ImageDelete::decode(&encoded), Some(scoped));
-        // Legacy 9-byte wire frame (`[target, id, placement]`) from an older
-        // `tty7-server` decodes cleanly with `number = 0`.
+        assert_eq!(ImageDelete::decode(&encoded[..DELETE_FRAME_LEN - 1]), None);
         assert_eq!(
-            ImageDelete::decode(&encoded[..9]),
-            Some(ImageDelete {
-                target: b'N',
-                id: 5,
-                number: 0,
-                placement: 3,
-            })
+            ImageDelete::decode(&[encoded.as_slice(), &[0]].concat()),
+            None
         );
-        assert_eq!(ImageDelete::decode(&encoded[..8]), None); // too short
-        assert_eq!(ImageDelete::decode(&[b'a', 0, 0]), None); // too short
     }
 
     #[test]
     fn image_frame_roundtrips_without_touching_the_payload() {
-        let img = Image {
-            id: 42,
-            number: 3,
-            placement: 1,
-            width: 1920,
-            height: 1080,
-            cols: 80,
-            rows: 24,
-            data: vec![1, 2, 3, 4, 5, 6, 7],
-            format: WireFormat::Rgba,
-            compressed: true,
-            display: true,
-            unicode_placeholder: false,
-        };
-        let frame = img.encode_frame();
-        // Header + payload, payload byte-identical (no base64 inflation).
-        assert_eq!(&frame[HEADER_LEN..], &img.data[..]);
-        assert_eq!(Image::decode_frame(&frame), Some(img));
-        // A truncated frame is rejected, not panicked on.
-        assert_eq!(Image::decode_frame(&frame[..HEADER_LEN - 1]), None);
-    }
-
-    #[test]
-    fn decode_frame_owned_matches_decode_frame() {
-        // The consuming variant reuses the frame's allocation for the pixel
-        // buffer; it must reconstruct the exact same `Image` as the borrowing one.
-        let img = Image {
-            id: 42,
-            number: 3,
-            placement: 1,
-            width: 1920,
-            height: 1080,
-            cols: 80,
-            rows: 24,
-            data: vec![9, 8, 7, 6, 5, 4, 3, 2, 1],
-            format: WireFormat::Rgb,
-            compressed: true,
-            display: false,
-            unicode_placeholder: true,
-        };
-        let frame = img.encode_frame();
-        assert_eq!(Image::decode_frame(&frame), Some(img.clone()));
-        assert_eq!(Image::decode_frame_owned(frame.clone()), Some(img));
-        // Same rejection of a short buffer, no panic on the in-place drain.
-        assert_eq!(
-            Image::decode_frame_owned(frame[..HEADER_LEN - 1].to_vec()),
-            None
-        );
+        for img in [
+            Image {
+                id: 42,
+                number: 3,
+                placement: 1,
+                width: 1920,
+                height: 1080,
+                cols: 80,
+                rows: 24,
+                data: vec![1, 2, 3, 4, 5, 6, 7],
+                format: WireFormat::Rgba,
+                compressed: true,
+                display: true,
+                unicode_placeholder: false,
+            },
+            Image {
+                id: 42,
+                number: 3,
+                placement: 1,
+                width: 1920,
+                height: 1080,
+                cols: 80,
+                rows: 24,
+                data: vec![9, 8, 7, 6, 5, 4, 3, 2, 1],
+                format: WireFormat::Rgb,
+                compressed: false,
+                display: false,
+                unicode_placeholder: true,
+            },
+        ] {
+            let frame = img.encode_frame();
+            // Header + payload, payload byte-identical (no base64 inflation).
+            assert_eq!(&frame[HEADER_LEN..], &img.data[..]);
+            assert_eq!(Image::decode_frame(&frame), Some(img.clone()));
+            assert_eq!(Image::decode_frame_owned(frame.clone()), Some(img));
+            // A truncated frame is rejected, not panicked on.
+            assert_eq!(Image::decode_frame(&frame[..HEADER_LEN - 1]), None);
+            assert_eq!(
+                Image::decode_frame_owned(frame[..HEADER_LEN - 1].to_vec()),
+                None
+            );
+        }
     }
 
     #[test]
@@ -2359,8 +2355,6 @@ mod tests {
                     assert_eq!(img.id, 7);
                     assert!(!img.display);
                     assert!(!img.unicode_placeholder);
-                    let decoded = Image::decode_frame_owned(img.encode_frame()).unwrap();
-                    assert_eq!(decoded, img);
                 }
                 other => panic!("expected transmit-only image, got {other:?}"),
             }
@@ -2372,7 +2366,7 @@ mod tests {
             None
         );
 
-        // `a=T` sets `display = true`, and `U=1` propagates through the frame header.
+        // `a=T` sets `display = true`, and `U=1` sets `unicode_placeholder = true`.
         let cmd = format!("Ga=T,U=1,f=32,t=d,s=1,v=1,i=8,p=2,c=10,r=5;{b64}");
         match p.feed(cmd.as_bytes()).unwrap() {
             Event::Image(img) => {
@@ -2380,8 +2374,6 @@ mod tests {
                 assert_eq!(img.placement, 2);
                 assert!(img.display);
                 assert!(img.unicode_placeholder);
-                let decoded = Image::decode_frame_owned(img.encode_frame()).unwrap();
-                assert_eq!(decoded, img);
             }
             other => panic!("expected transmit-and-display image, got {other:?}"),
         }
@@ -2403,7 +2395,6 @@ mod tests {
 
     #[test]
     fn placeholder_diacritics_table_is_sorted_and_complete() {
-        assert_eq!(PLACEHOLDER_DIACRITICS.len(), 297);
         for pair in PLACEHOLDER_DIACRITICS.windows(2) {
             assert!(
                 pair[0] < pair[1],

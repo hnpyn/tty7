@@ -12159,7 +12159,7 @@ mod gpui_tests {
                 view.clear_scrollback(cx);
 
                 assert!(
-                    view.terminal.images().snapshot().is_empty(),
+                    view.terminal.images().take_paint_state().1.is_empty(),
                     "a stale anchor blits the frame over live output, or off-screen \
                      entirely — the daemon never replays the frame to correct it"
                 );
@@ -12186,21 +12186,10 @@ mod gpui_tests {
         );
         let mixed = format!("foo{ph_only}bar");
         let stream = format!("{ph_only}\r\n{mixed}\r\n");
-        DaemonMsg::Output(stream.into_bytes())
-            .encode(&mut daemon)
-            .unwrap();
-
-        for _ in 0..200 {
-            let ready = window
-                .update(cx, |view, _, _| {
-                    view.terminal.term.lock().grid()[Line(1)][Column(0)].c == 'f'
-                })
-                .unwrap();
-            if ready {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        super::prompt_handover_tests::output(&mut daemon, stream.as_bytes());
+        super::prompt_handover_tests::settle(cx, &window, "placeholder rows landed", |view| {
+            view.terminal.term.lock().grid()[Line(1)][Column(0)].c == 'f'
+        });
 
         window
             .update(cx, |view, _, _| {
@@ -18466,7 +18455,7 @@ mod prompt_handover_tests {
         out
     }
 
-    fn settle(
+    pub(super) fn settle(
         cx: &mut TestAppContext,
         window: &gpui::WindowHandle<TerminalView>,
         what: &str,
@@ -18483,7 +18472,7 @@ mod prompt_handover_tests {
     }
 
     /// Bytes from the pane's pty, the way the daemon forwards them.
-    fn output(daemon: &mut Stream, bytes: &[u8]) {
+    pub(super) fn output(daemon: &mut Stream, bytes: &[u8]) {
         DaemonMsg::Output(bytes.to_vec()).encode(daemon).unwrap();
     }
 
