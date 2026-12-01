@@ -4745,7 +4745,7 @@ mod gpui_tests {
                 view.clear_scrollback(cx);
 
                 assert!(
-                    view.terminal.images().snapshot().is_empty(),
+                    view.terminal.images().take_paint_state().1.is_empty(),
                     "a stale anchor blits the frame over live output, or off-screen \
                      entirely — the daemon never replays the frame to correct it"
                 );

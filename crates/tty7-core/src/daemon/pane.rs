@@ -5334,6 +5334,8 @@ mod tests {
             other => panic!("expected PlaceImage, got {other:?}"),
         }
         assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"post"));
+        assert_eq!(sub_rx.try_recv(), Ok(DaemonMsg::Exited { code: None }));
+        assert!(sub_rx.try_recv().is_err(), "no trailing frames");
     }
 
     #[test]
