@@ -140,8 +140,34 @@ struct PendingDirectPlacement {
     anchor_col: usize,
 }
 
-/// Lightweight per-frame paint snapshot of a pane's placements and stored image
-/// metadata. Empty on non-graphics panes with zero allocations.
+fn find_virtual_placement(
+    virtual_placements: &HashMap<(u32, u32), VirtualPlacement>,
+    id: u32,
+    placement: u32,
+) -> Option<&VirtualPlacement> {
+    if let Some(vp) = virtual_placements.get(&(id, placement)) {
+        return Some(vp);
+    }
+    // When placeholder cells omit underline color (`placement == 0`) and no
+    // explicit `(id, 0)` virtual placement was registered, fall back to a
+    // unique virtual placement for `id` if one exists.
+    if placement == 0 {
+        let mut found = None;
+        for (&(vp_id, _), vp) in virtual_placements {
+            if vp_id == id {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(vp);
+            }
+        }
+        return found;
+    }
+    None
+}
+
+/// Full snapshot of a pane's placements and stored image metadata (test helper).
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub struct ImageSnapshot {
     pub placed: Vec<PlacedImage>,
@@ -149,8 +175,8 @@ pub struct ImageSnapshot {
     virtual_placements: HashMap<(u32, u32), VirtualPlacement>,
 }
 
+#[cfg(test)]
 impl ImageSnapshot {
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.placed.is_empty() && self.stored.is_empty() && self.virtual_placements.is_empty()
     }
@@ -160,25 +186,7 @@ impl ImageSnapshot {
     }
 
     pub fn virtual_placement(&self, id: u32, placement: u32) -> Option<&VirtualPlacement> {
-        if let Some(vp) = self.virtual_placements.get(&(id, placement)) {
-            return Some(vp);
-        }
-        // When placeholder cells omit underline color (`placement == 0`) and no
-        // explicit `(id, 0)` virtual placement was registered, fall back to a
-        // unique virtual placement for `id` if one exists.
-        if placement == 0 {
-            let mut found = None;
-            for (&(vp_id, _), vp) in &self.virtual_placements {
-                if vp_id == id {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(vp);
-                }
-            }
-            return found;
-        }
-        None
+        find_virtual_placement(&self.virtual_placements, id, placement)
     }
 }
 
@@ -860,8 +868,52 @@ impl ImageStore {
         inner.retire_candidates(removed);
     }
 
+    /// Drain retired atlas images and snapshot direct placements in one lock
+    /// acquisition without cloning the `stored` / `virtual_placements` maps.
+    ///
+    /// Draining `retired` inside the same lock *before* any subsequent
+    /// [`claim_placeholder_if`](Self::claim_placeholder_if) preserves the
+    /// ordering invariant: an image still live in `stored` or `placed` can
+    /// never be in the returned `retired` list, so `window.drop_image` at the
+    /// end of paint never evicts an image this frame just painted.
+    ///
+    /// Zero allocations when `retired` and `placed` are empty — even if
+    /// `stored` holds hundreds of cached images.
+    pub fn take_paint_state(&self) -> (Vec<Arc<RenderImage>>, Vec<PlacedImage>) {
+        self.0
+            .lock()
+            .map(|mut s| {
+                let retired = std::mem::take(&mut s.retired);
+                let placed = if s.placed.is_empty() {
+                    Vec::new()
+                } else {
+                    s.placed.clone()
+                };
+                (retired, placed)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Look up one visible Unicode placeholder run in O(1), compute its layout
+    /// via `layout`, and atomically claim the stored image for paint under the
+    /// same lock — avoiding per-frame `HashMap` clones.
+    pub fn claim_placeholder_if<T>(
+        &self,
+        image_id: u32,
+        placement_id: u32,
+        layout: impl FnOnce(&StoredImage, VirtualPlacement) -> Option<T>,
+    ) -> Option<(Arc<RenderImage>, T)> {
+        let inner = self.0.lock().ok()?;
+        let stored = inner.stored.get(&image_id)?;
+        let vp = *find_virtual_placement(&inner.virtual_placements, image_id, placement_id)?;
+        let computed = layout(stored, vp)?;
+        stored.painted.store(true, Ordering::Release);
+        Some((stored.data.clone(), computed))
+    }
+
     /// Snapshot the placed images, cached image metadata, and virtual
-    /// placements for a paint pass. Zero allocations when the store is empty.
+    /// placements (test helper).
+    #[cfg(test)]
     pub fn snapshot(&self) -> ImageSnapshot {
         self.0
             .lock()
@@ -908,7 +960,8 @@ impl ImageStore {
     }
 
     /// Claim one still-current cached image immediately before painting it via
-    /// Unicode placeholders.
+    /// Unicode placeholders (test helper).
+    #[cfg(test)]
     pub fn claim_stored_for_paint(&self, image: &StoredImage) -> bool {
         self.0
             .lock()
@@ -929,6 +982,7 @@ impl ImageStore {
     /// evict from the sprite atlas (`Window::drop_image`). Draining here — the
     /// one place with `&mut Window` — is what stops a 60fps re-transmitting
     /// sender from leaking a GPU tile per frame and dragging the compositor down.
+    #[cfg(test)]
     pub fn take_retired(&self) -> Vec<Arc<RenderImage>> {
         self.0
             .lock()
@@ -2727,5 +2781,67 @@ mod tests {
         assert!(snap.virtual_placement(1, 3).is_some());
         assert!(snap.virtual_placement(1, 4).is_some());
         assert!(snap.virtual_placement(1, 5).is_some());
+    }
+
+    #[test]
+    fn take_paint_state_and_claim_placeholder_if_avoid_cloning_and_track_painted() {
+        let store = ImageStore::new();
+        let decoded = decode(&mut red_pixel()).unwrap();
+        store.insert_image(transmit_frame(10), decoded);
+        store.place_from_command(
+            ImagePlacement {
+                id: 10,
+                number: 0,
+                placement: 3,
+                cols: 8,
+                rows: 4,
+                unicode_placeholder: true,
+            },
+            0,
+            0,
+        );
+
+        let (retired, placed) = store.take_paint_state();
+        assert!(retired.is_empty());
+        assert!(placed.is_empty());
+
+        // Returning None from layout must not mark the image as painted.
+        let skipped = store.claim_placeholder_if(10, 3, |_, _| None::<()>);
+        assert!(skipped.is_none());
+        assert!(
+            !store
+                .snapshot()
+                .stored(10)
+                .unwrap()
+                .painted
+                .load(Ordering::Acquire)
+        );
+
+        // Returning Some claims the image and resolves unique fallback when placement_id == 0.
+        let claimed = store.claim_placeholder_if(10, 0, |stored, vp| {
+            Some((stored.width_px, stored.height_px, vp.cols, vp.rows))
+        });
+        let (data, dims) = claimed.expect("unique virtual placement should resolve");
+        assert_eq!(dims, (1, 1, 8, 4));
+        assert!(
+            store
+                .snapshot()
+                .stored(10)
+                .unwrap()
+                .painted
+                .load(Ordering::Acquire)
+        );
+
+        // Freeing the stored image now retires the painted RenderImage.
+        store.delete(&ImageDelete {
+            target: b'I',
+            id: 10,
+            number: 0,
+            placement: 0,
+        });
+        let (retired, placed) = store.take_paint_state();
+        assert!(placed.is_empty());
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &data));
     }
 }
