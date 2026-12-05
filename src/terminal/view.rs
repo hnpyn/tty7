@@ -2851,12 +2851,7 @@ impl TerminalView {
             cx,
             // The repository root is the nearest ancestor holding `.git`.
             // Walking up the tree is disk IO, so it stays off the UI thread.
-            move || {
-                probe
-                    .ancestors()
-                    .find(|a| a.join(".git").exists())
-                    .map(std::path::Path::to_path_buf)
-            },
+            move || repo_root_of(&probe),
             move |view, root, cx| {
                 view.link_repo_root_pending = false;
                 view.link_repo_root = Some((cwd, root));
@@ -2864,6 +2859,16 @@ impl TerminalView {
             },
         );
     }
+}
+
+/// The repository root around `path`: its nearest ancestor holding `.git`.
+///
+/// `.git` is a directory in a normal checkout and a file in a worktree; both
+/// count, so the test is `exists` rather than `is_dir`.
+fn repo_root_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    path.ancestors()
+        .find(|a| a.join(".git").exists())
+        .map(std::path::Path::to_path_buf)
 }
 
 /// Why closing a pane would end work that is still going on.
@@ -3477,6 +3482,38 @@ mod tests {
     use alacritty_terminal::term::TermMode;
     use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Modifiers};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_nearest_ancestor_holding_dot_git_is_the_repo_root() {
+        use super::repo_root_of;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let deep = repo.join("sub").join("deep");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(repo_root_of(&deep), Some(repo.clone()));
+        assert_eq!(repo_root_of(&repo), Some(repo));
+    }
+
+    #[test]
+    fn a_tree_without_dot_git_has_no_repo_root() {
+        use super::repo_root_of;
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("plain").join("sub");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(repo_root_of(&deep), None);
+    }
+
+    #[test]
+    fn dot_git_as_a_file_counts_as_a_repo_root() {
+        use super::repo_root_of;
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        let deep = worktree.join("src");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
+        assert_eq!(repo_root_of(&deep), Some(worktree));
+    }
 
     #[test]
     fn a_title_the_tab_already_shows_drops_the_one_that_was_waiting() {

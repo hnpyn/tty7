@@ -2285,12 +2285,11 @@ impl Element for TerminalElement {
         let fits = (bounds.size.height.as_f32() / line_height.as_f32())
             .floor()
             .max(1.0) as usize;
-        let rows = fits;
 
         self.view.update(cx, |view, cx| {
             view.set_grid_size(
                 cols,
-                rows,
+                fits,
                 cell_width,
                 line_height,
                 window.scale_factor(),
@@ -2309,7 +2308,7 @@ impl Element for TerminalElement {
             cell_width,
             line_height,
             cols,
-            rows,
+            rows: fits,
             hitbox,
         }
     }
