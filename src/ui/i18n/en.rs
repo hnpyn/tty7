@@ -55,28 +55,6 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::TerminalContextClear => "Clear",
         L10nKey::CmdNewWindow => "New Window",
         L10nKey::CmdCloseWindow => "Close Window",
-        L10nKey::ComposerPlaceholder => "Message {agent}   ·   @ files   / commands",
-        L10nKey::ComposerPlaceholderFiles => "Message {agent}   ·   @ files",
-        L10nKey::ComposerSendTip => "Send (Enter)  ·  Shift+Enter for a new line",
-        L10nKey::ComposerAttach => "Attach files or images",
-        L10nKey::ComposerMenuCommands => "Commands",
-        L10nKey::ComposerMenuFiles => "Files",
-        L10nKey::ComposerCmdProject => "Project command",
-        L10nKey::ComposerCmdUser => "User command",
-        L10nKey::ComposerAgentAsking => {
-            "{agent} is asking something. Answer it in the terminal, then send."
-        }
-        L10nKey::ComposerModeDefault => "Ask before edits",
-        L10nKey::ComposerModeAcceptEdits => "Accept edits",
-        L10nKey::ComposerModePlan => "Plan mode",
-        L10nKey::ComposerModeBypass => "Bypass permissions",
-        L10nKey::ComposerModeAuto => "Auto mode",
-        L10nKey::ComposerModeTip => "Permission mode  ·  Shift+Tab to cycle",
-        L10nKey::ComposerModel => "Model",
-        L10nKey::ComposerModelTip => "Switch model",
-        L10nKey::ComposerModelDefault => "Default (recommended)",
-        L10nKey::ComposerEffort => "Effort",
-        L10nKey::ComposerEffortTip => "Reasoning effort  ·  click to change",
         L10nKey::AppMenuMinimize => "Minimize",
         L10nKey::AppMenuZoom => "Zoom",
         L10nKey::ShellFellBack => {

@@ -1,5 +1,5 @@
 use gpui::{
-    App, Background, Hsla, Menu, MenuItem, OsAction, Pixels, Styled, SystemMenuType, Window,
+    App, Background, Hsla, Menu, MenuItem, OsAction, Styled, SystemMenuType, Window,
     WindowBackgroundAppearance, linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_component::input::{Cut, Redo, Undo};
@@ -867,15 +867,6 @@ pub(crate) fn floating_surface<T: Styled>(element: T, cx: &App) -> T {
         .border_color(theme.border.opacity(0.65))
         .rounded(crate::ui::rounding::POPOVER_RADIUS)
         .shadow_xl()
-}
-
-/// One device pixel: the v4 hairline, 0.5px on a Retina panel and a whole
-/// pixel on a 1x one. A literal `px(0.5)` would be antialiased down to half
-/// its ink on a 1x display, under the contrast floor `divider` is held to.
-// C1-b: the composer was its only caller; kept until the follow-up step decides.
-#[allow(dead_code)]
-pub(crate) fn hairline(window: &Window) -> Pixels {
-    px(1. / window.scale_factor().max(1.))
 }
 
 pub(crate) fn apply_cursor_hide_mode(cx: &mut App) {

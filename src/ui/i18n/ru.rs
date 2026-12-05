@@ -55,28 +55,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::TerminalContextClear => "Очистить",
         L10nKey::CmdNewWindow => "Новое окно",
         L10nKey::CmdCloseWindow => "Закрыть окно",
-        L10nKey::ComposerPlaceholder => "Сообщение {agent} · @ файлы / команды",
-        L10nKey::ComposerPlaceholderFiles => "Сообщение {agent} · @ файлы",
-        L10nKey::ComposerSendTip => "Отправить (Enter) · Shift+Enter для новой строки",
-        L10nKey::ComposerAttach => "Прикрепить файлы или изображения",
-        L10nKey::ComposerMenuCommands => "Команды",
-        L10nKey::ComposerMenuFiles => "Файлы",
-        L10nKey::ComposerCmdProject => "Команда проекта",
-        L10nKey::ComposerCmdUser => "Команда пользователя",
-        L10nKey::ComposerAgentAsking => {
-            "{agent} задал вопрос. Ответьте в терминале, затем отправьте сообщение."
-        }
-        L10nKey::ComposerModeDefault => "Спрашивать перед правками",
-        L10nKey::ComposerModeAcceptEdits => "Разрешать правки",
-        L10nKey::ComposerModePlan => "Планирование",
-        L10nKey::ComposerModeBypass => "Без запросов разрешений",
-        L10nKey::ComposerModeAuto => "Автоматически",
-        L10nKey::ComposerModeTip => "Режим разрешений · Shift+Tab переключает",
-        L10nKey::ComposerModel => "Модель",
-        L10nKey::ComposerModelTip => "Сменить модель",
-        L10nKey::ComposerModelDefault => "По умолчанию (рекомендуется)",
-        L10nKey::ComposerEffort => "Глубина рассуждений",
-        L10nKey::ComposerEffortTip => "Глубина рассуждений · нажмите, чтобы сменить",
         L10nKey::AppMenuMinimize => "Свернуть",
         L10nKey::AppMenuZoom => "Изменить масштаб",
         L10nKey::ShellFellBack => {

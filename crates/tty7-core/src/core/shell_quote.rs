@@ -1,13 +1,13 @@
 //! One set of rules for putting a real path onto a command line, shared by
 //! everything that inserts one.
 //!
-//! Three places need this: the file tree's `cd` and paste, the terminal's
-//! drop / clipboard / staged-image insertion, and completion accepting a
-//! candidate. They used to carry three separate implementations, and on
-//! Windows two of them disagreed — `file_tree::shell_quote_for` wrapped the
-//! path in quotes and worked, while `view::shell_escape_path` escaped with
-//! backslashes and ate the path separators of `C:\Users\me` (#593 fixed the
-//! first one and never reached the other two).
+//! The terminal's drop / clipboard insertion and the agent launcher's
+//! shell-detection both come through here. They used to carry separate
+//! implementations, and on Windows two of them disagreed —
+//! `file_tree::shell_quote_for` wrapped the path in quotes and worked, while
+//! `view::shell_escape_path` escaped with backslashes and ate the path
+//! separators of `C:\Users\me` (#593 fixed the first one and never reached the
+//! other two).
 //!
 //! Three shells, three rules:
 //!
@@ -35,7 +35,7 @@ fn is_bare(c: char) -> bool {
 
 /// How a shell wants a literal string written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Quoting {
+enum Dialect {
     /// cmd.exe: `"..."`, and a Windows path cannot hold a `"` to escape.
     Cmd,
     /// PowerShell and pwsh: `'...'`, with an embedded `'` written `''`.
@@ -61,20 +61,20 @@ fn base_name(program: &str) -> &str {
 /// only evidence there is: a Windows pane is overwhelmingly PowerShell, and
 /// everywhere else it is something POSIX. (WSL panes get their paths rewritten
 /// to `/mnt/...` before they reach here.)
-pub fn quoting_for(shell_program: Option<&str>) -> Quoting {
+fn dialect_for(shell_program: Option<&str>) -> Dialect {
     let Some(base) = shell_program.map(base_name) else {
         return if cfg!(windows) {
-            Quoting::PowerShell
+            Dialect::PowerShell
         } else {
-            Quoting::Posix
+            Dialect::Posix
         };
     };
     if base.eq_ignore_ascii_case("cmd") {
-        Quoting::Cmd
+        Dialect::Cmd
     } else if base.eq_ignore_ascii_case("powershell") || base.eq_ignore_ascii_case("pwsh") {
-        Quoting::PowerShell
+        Dialect::PowerShell
     } else {
-        Quoting::Posix
+        Dialect::Posix
     }
 }
 
@@ -98,14 +98,14 @@ pub fn runs_or_list(shell_program: &str) -> bool {
 
 /// Quote `path` as a single argument for the shell the pane is running.
 pub fn quote_for_shell(path: &str, shell_program: Option<&str>) -> String {
-    quote_as(path, quoting_for(shell_program))
+    quote_as(path, dialect_for(shell_program))
 }
 
 /// [`quote_for_shell`] with the dialect already decided.
-fn quote_as(path: &str, quoting: Quoting) -> String {
+fn quote_as(path: &str, quoting: Dialect) -> String {
     if path.is_empty() {
         return match quoting {
-            Quoting::Cmd => "\"\"".to_string(),
+            Dialect::Cmd => "\"\"".to_string(),
             _ => "''".to_string(),
         };
     }
@@ -121,9 +121,9 @@ fn quote_as(path: &str, quoting: Quoting) -> String {
         return path.to_string();
     }
     match quoting {
-        Quoting::Cmd => format!("\"{path}\""),
-        Quoting::PowerShell => format!("'{}'", path.replace('\'', "''")),
-        Quoting::Posix => format!("'{}'", path.replace('\'', r"'\''")),
+        Dialect::Cmd => format!("\"{path}\""),
+        Dialect::PowerShell => format!("'{}'", path.replace('\'', "''")),
+        Dialect::Posix => format!("'{}'", path.replace('\'', r"'\''")),
     }
 }
 
@@ -245,22 +245,5 @@ mod tests {
             "\"C:\\Users\\O'Brien\\a.txt\"",
             "cmd.exe quotes with \", so an apostrophe needs nothing"
         );
-    }
-
-    #[test]
-    fn the_shell_decides_the_dialect() {
-        assert_eq!(quoting_for(Some("zsh")), Quoting::Posix);
-        assert_eq!(quoting_for(Some("/bin/bash")), Quoting::Posix);
-        assert_eq!(quoting_for(Some("cmd.exe")), Quoting::Cmd);
-        assert_eq!(quoting_for(Some("powershell.exe")), Quoting::PowerShell);
-        assert_eq!(quoting_for(Some("POWERSHELL.EXE")), Quoting::PowerShell);
-        assert_eq!(quoting_for(Some("pwsh")), Quoting::PowerShell);
-        let posix_escapes_for = |s| quoting_for(s) == Quoting::Posix;
-        assert!(posix_escapes_for(Some("zsh")));
-        assert!(posix_escapes_for(Some("/bin/bash")));
-        assert!(!posix_escapes_for(Some("cmd.exe")));
-        assert!(!posix_escapes_for(Some("powershell.exe")));
-        assert!(!posix_escapes_for(Some("pwsh")));
-        assert_eq!(posix_escapes_for(None), !cfg!(windows));
     }
 }

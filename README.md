@@ -60,7 +60,6 @@ Custom themes are `themes/*.yaml` or `themes/*.itermcolors` next to `config.json
 | Larger / smaller font | ⌘= / ⌘- | Ctrl+= / Ctrl+- |
 | Reset font | ⌘0 | Ctrl+0 |
 | Newline | Shift+Enter | Shift+Enter |
-| Toggle the composer | ⌘I | Ctrl+Shift+I |
 | Full screen | ⌘⌃F | F11 |
 | Open config | ⌘, | Ctrl+, |
 | Quit | ⌘Q | Ctrl+Shift+Q |

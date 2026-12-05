@@ -60,7 +60,6 @@ cargo build --release
 | 放大 / 缩小字体 | ⌘= / ⌘- | Ctrl+= / Ctrl+- |
 | 重置字体 | ⌘0 | Ctrl+0 |
 | 换行 | Shift+Enter | Shift+Enter |
-| 打开输入框 | ⌘I | Ctrl+Shift+I |
 | 全屏 | ⌘⌃F | F11 |
 | 打开配置 | ⌘, | Ctrl+, |
 | 退出 | ⌘Q | Ctrl+Shift+Q |

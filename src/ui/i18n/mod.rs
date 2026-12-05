@@ -51,9 +51,6 @@ thread_local! {
 /// compile.
 macro_rules! l10n_keys {
     ($($key:ident),* $(,)?) => {
-        // C1-b: the composer's strings stay until the follow-up step prunes
-        // them; the variants it was the only user of are unconstructed now.
-        #[allow(dead_code)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum L10nKey { $($key),* }
 
@@ -116,26 +113,6 @@ l10n_keys! {
     TerminalContextClear,
     CmdNewWindow,
     CmdCloseWindow,
-    ComposerPlaceholder,
-    ComposerPlaceholderFiles,
-    ComposerSendTip,
-    ComposerAttach,
-    ComposerMenuCommands,
-    ComposerMenuFiles,
-    ComposerCmdProject,
-    ComposerCmdUser,
-    ComposerAgentAsking,
-    ComposerModeDefault,
-    ComposerModeAcceptEdits,
-    ComposerModePlan,
-    ComposerModeBypass,
-    ComposerModeAuto,
-    ComposerModeTip,
-    ComposerModel,
-    ComposerModelTip,
-    ComposerModelDefault,
-    ComposerEffort,
-    ComposerEffortTip,
     AppMenuMinimize,
     AppMenuZoom,
     ShellFellBack,
