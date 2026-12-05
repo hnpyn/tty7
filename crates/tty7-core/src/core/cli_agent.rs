@@ -878,9 +878,9 @@ pub struct AgentSessionState {
     pub since_ms: Option<u64>,
 }
 
-/// What an agent says about how it is set up — what the message composer's
-/// toolbar shows. Each field is only ever what the agent reported; a field
-/// it has not reported stays `None` rather than being guessed at.
+/// What an agent says about how it is set up. Each field is only ever what the
+/// agent reported; a field it has not reported stays `None` rather than being
+/// guessed at.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentReadout {
     /// The agent's own word for it: `default`, `acceptEdits`, `plan`,

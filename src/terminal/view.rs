@@ -45,7 +45,6 @@ actions!(
         FindPrevious,
         ClearScrollback,
         InsertNewline,
-        ToggleComposer,
     ]
 );
 
@@ -225,10 +224,6 @@ pub struct TerminalView {
     pub search: Option<SearchState>,
     pub cursor_visible: bool,
     pub(super) search_focused: bool,
-    /// The message box docked under an agent, once it has been asked for —
-    /// see [`super::composer`].
-    pub(super) composer: Option<super::composer::Composer>,
-    pub(super) composer_focused: bool,
     pub(super) search_case_sensitive: bool,
     pub(super) search_regex: bool,
     pub(super) search_regex_error: bool,
@@ -533,6 +528,8 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 /// inserts every byte literally, but delivered raw each one hits a binding
 /// (Tab completes, `^C` abandons the line). A line past 512 bytes is pasted
 /// too, so a long command does not pay a per-keystroke redraw.
+// C1-b: the composer was its only caller; kept until the follow-up step decides.
+#[allow(dead_code)]
 pub(super) fn types_cleanly(line: &str) -> bool {
     line.len() <= 512 && !line.chars().any(char::is_control)
 }
@@ -566,6 +563,8 @@ pub(super) fn pasted_paths_text(paths: &[String], shell: Option<&str>) -> String
 }
 
 /// Whether the clipboard carries files rather than (only) text.
+// C1-b: the composer was its only caller; kept until the follow-up step decides.
+#[allow(dead_code)]
 pub(super) fn clipboard_has_paths(item: &ClipboardItem) -> bool {
     !clipboard_paths(item).is_empty()
 }
@@ -609,7 +608,10 @@ fn stages_clipboard_image(is_remote: bool) -> bool {
 /// word completes against its *cwd's* path prefix (`resolve_dir` keeps the
 /// prefix when a rooted word lands on it) — so a drive-spelled cwd would send
 /// `ls /etc<Tab>` to `C:\etc` instead of the distro's `/etc`. One prefix,
-/// one meaning. A distro name with a path separator cannot name a share.
+/// One meaning. A distro name with a path separator cannot name a share.
+// C1-b: the composer's file completion was the only caller; kept for the Files
+// panel follow-up.
+#[allow(dead_code)]
 fn wsl_share_path(distro: &str, posix: &str) -> Option<std::path::PathBuf> {
     if distro.is_empty() || distro.contains(['\\', '/']) {
         return None;
@@ -627,6 +629,8 @@ fn wsl_share_path(distro: &str, posix: &str) -> Option<std::path::PathBuf> {
 /// A pane that runs `wsl.exe` is tagged by its remote context. Only this
 /// machine's panes may take the share; a remote host's same-named distro
 /// would list the wrong files.
+// C1-b: only the composer's file completion used this; kept for the Files panel.
+#[allow(dead_code)]
 fn wsl_share_distro(remote: Option<&crate::daemon::protocol::RemoteContext>) -> Option<String> {
     let remote = remote?;
     (remote.kind == crate::daemon::protocol::RemoteKind::Wsl).then(|| remote.target.clone())
@@ -644,6 +648,8 @@ fn wsl_share_distro(remote: Option<&crate::daemon::protocol::RemoteContext>) -> 
 /// shell ssh'd onward to a machine tty7 has no link to — has no spelling
 /// here, and rooting the tree at it could only list nothing or the wrong
 /// machine's files.
+// C1-b: only the composer's file completion used this; kept for the Files panel.
+#[allow(dead_code)]
 fn files_cwd(
     host_cwd: Option<std::path::PathBuf>,
     wsl_distro: Option<&str>,
@@ -960,8 +966,6 @@ impl TerminalView {
             search: None,
             cursor_visible: true,
             search_focused: false,
-            composer: None,
-            composer_focused: false,
             search_case_sensitive: false,
             search_regex: false,
             search_regex_error: false,
@@ -1132,6 +1136,8 @@ impl TerminalView {
     /// Follows a coding agent the way [`Self::effective_cwd`] does. A WSL
     /// pane gets no `git_status_cwd` (its paths are not its host's), so the
     /// agent's own cwd is read here directly before the shell's.
+    // C1-b: kept for the Files panel follow-up; no caller since the composer went.
+    #[allow(dead_code)]
     pub fn files_cwd(&self) -> Option<std::path::PathBuf> {
         let distro = wsl_share_distro(self.terminal.remote_context().as_ref());
         let cwd = self
@@ -1265,17 +1271,6 @@ impl TerminalView {
         };
         let ks = reshaped.as_ref().unwrap_or(&ev.keystroke);
         let m = &ks.modifiers;
-
-        if self.composer_focused {
-            if ks.key == "escape" {
-                self.composer_escape(window, cx);
-                cx.stop_propagation();
-            } else if ks.key == "c" && m.control && !m.platform && !m.alt && !m.shift {
-                self.composer_interrupt(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
 
         if self.search.is_some() && self.search_focused {
             if ks.key == "escape" {
@@ -1486,11 +1481,6 @@ impl TerminalView {
         self.select_all(cx);
     }
     pub fn paste(&mut self, text: String, cx: &mut Context<Self>) {
-        // The agent's input is under the box, so a paste meant for it goes
-        // into the box — out of sight under it, it would be sent unseen.
-        if self.composer_takes_typing(&text, cx) {
-            return;
-        }
         // What is pasted lands on the prompt, so the prompt is what has to be
         // on screen. This also clears the selection.
         self.jump_to_prompt();
@@ -1756,15 +1746,11 @@ impl TerminalView {
         self.paste_local_paths(paths.paths().to_vec(), cx);
     }
 
-    /// Paste paths already spelled the way the pane's host reads them: into
-    /// the composer as attachments when it has the keyboard, and as shell
-    /// words onto the line otherwise. Every route that turns files into
-    /// something to paste — a drop, a copied file, a screenshot, an upload to
-    /// a remote pane — ends here.
+    /// Paste paths already spelled the way the pane's host reads them, as
+    /// shell words onto the line. Every route that turns files into something
+    /// to paste — a drop, a copied file, a screenshot, an upload to a remote
+    /// pane — ends here.
     fn paste_paths(&mut self, spelled: Vec<String>, cx: &mut Context<Self>) {
-        let Some(spelled) = self.composer_takes_paths(spelled, cx) else {
-            return;
-        };
         let text = pasted_paths_text(&spelled, None);
         self.paste(text, cx);
     }
@@ -1787,15 +1773,6 @@ impl TerminalView {
     }
 
     fn paste_clipboard_image(&mut self, img: &gpui::Image, cx: &mut Context<Self>) {
-        // A screenshot pasted into the composer is one of its attachments,
-        // shown as a chip like a copied file. Forwarded as SYN it would land
-        // in the agent's own input, hidden under the box.
-        if self.composer_takes_files()
-            && let Some(path) = write_clipboard_image(img)
-        {
-            self.paste_local_paths(vec![path], cx);
-            return;
-        }
         if self.paste_clipboard_image_as_path(img, cx) {
             return;
         }
@@ -2084,17 +2061,14 @@ impl TerminalView {
     /// the chord themselves; everyone else gets the legacy newline, which on
     /// ConPTY is the Ctrl+J pair a native console reader still understands.
     fn insert_newline_action(&mut self, cx: &mut Context<Self>) {
-        if self.composer_focused
-            || (self.search.is_some() && self.search_focused)
-            || self.key_flags().kitty_active()
-        {
+        if (self.search.is_some() && self.search_focused) || self.key_flags().kitty_active() {
             cx.propagate();
             return;
         }
         self.send_to_pty(self.key_flags().legacy_newline_bytes(), cx);
     }
     fn tab_pressed(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if self.composer_focused || self.search_focused {
+        if self.search_focused {
             cx.propagate();
             return;
         }
@@ -2107,9 +2081,6 @@ impl TerminalView {
     }
     pub fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.terminal.exited || text.is_empty() {
-            return;
-        }
-        if self.composer_takes_typing(text, cx) {
             return;
         }
         // Typing goes to the prompt, so the view has to be looking at it.
@@ -3019,18 +2990,12 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_frame_facts();
         self.sync_scrollbar();
-        self.sync_composer(window, cx);
         let entity = cx.entity();
         let search_bar = self
             .search
             .as_ref()
             .map(|s| self.render_search_bar(s, window, cx));
 
-        let (composer_docked, composer_over) = match self.render_composer(window, cx) {
-            Some((el, true)) => (Some(el), None),
-            Some((el, false)) => (None, Some(el)),
-            None => (None, None),
-        };
         let menu_focus = self.focus_handle.clone();
         let has_selection = self.any_selection();
         let menu_view = cx.entity();
@@ -3046,8 +3011,6 @@ impl Render for TerminalView {
             .key_context(self.key_context())
             .size_full()
             .relative()
-            // A column so the composer docks under the grid and takes its rows
-            // from it: the grid's laid-out height is what sizes the pty.
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -3134,9 +3097,6 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &InsertNewline, _w, cx| {
                 this.insert_newline_action(cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleComposer, window, cx| {
-                this.toggle_composer(window, cx);
-            }))
             .on_action(cx.listener(|this, _: &SendTab, _w, cx| {
                 this.tab_pressed(true, cx);
             }))
@@ -3144,10 +3104,8 @@ impl Render for TerminalView {
                 this.tab_pressed(false, cx);
             }))
             .child(TerminalElement::new(entity))
-            .children(composer_docked)
             .child(self.render_scrollbar())
             .children(search_bar)
-            .children(composer_over)
             .context_menu(move |menu, _window, cx| {
                 // Suppressing the popup means handing back an item-less menu:
                 // gpui-component's `ContextMenu` element skips rendering the
@@ -6313,264 +6271,6 @@ mod gpui_tests {
             .unwrap();
     }
 
-    /// The composer end to end on a live pane: laid over the agent's input
-    /// once the input is on screen, a message leaves as one paste and then its
-    /// own Enter, the box steps aside — keyboard and all — while the agent
-    /// shows something else where its input goes, comes back when the input
-    /// does, and is gone when the agent quits.
-    #[gpui::test]
-    fn the_composer_stands_in_for_the_agents_input_and_steps_aside_for_its_prompts(
-        cx: &mut TestAppContext,
-    ) {
-        use crate::core::cli_agent::{AgentSessionState, AgentStatus, CLIAgent};
-
-        let (window, view, daemon) = rooted_harness(cx);
-        let draw = |cx: &mut TestAppContext| {
-            window.update(cx, |_, window, _| window.refresh()).unwrap();
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(400));
-            cx.run_until_parked();
-        };
-        let wait_for = |cx: &mut TestAppContext, want: &dyn Fn(&TerminalView) -> bool| {
-            for _ in 0..200 {
-                if cx.update(|cx| want(view.read(cx))) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            panic!("the pane never got there");
-        };
-        let screen_has = |v: &TerminalView, needle: char| {
-            let term = v.terminal.term.lock();
-            let grid = term.grid();
-            (0..grid.screen_lines() as i32)
-                .any(|l| (0..grid.columns()).any(|c| grid[Line(l)][Column(c)].c == needle))
-        };
-        // Let the window lay the grid out first: the agent draws for the size
-        // it is given, as Claude Code does after every resize.
-        draw(cx);
-        let (cols, lines) = cx.update(|cx| {
-            let term = view.read(cx).terminal.term.lock();
-            (term.columns(), term.screen_lines())
-        });
-        let rule = "─".repeat(cols);
-        // Claude Code's input, as it draws it: the prompt between two rules
-        // at the bottom of the screen, its status row under them.
-        let input = format!(
-            "\x1b[2J\x1b[H⏺ Ready.\x1b[{};1H{rule}\x1b[{};1H❯ \x1b[{};1H{rule}\x1b[{};1H  ? for shortcuts",
-            lines - 3,
-            lines - 2,
-            lines - 1,
-            lines,
-        );
-
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| v.toggle_composer(window, cx));
-            })
-            .unwrap();
-        assert!(
-            cx.update(|cx| view.read(cx).composer.is_none()),
-            "a shell has nobody to compose for"
-        );
-
-        daemon.send(DaemonMsg::Agent(Some(CLIAgent::Claude)));
-        daemon.send(DaemonMsg::Output(
-            format!("\x1b[?2004h{input}").into_bytes(),
-        ));
-        wait_for(cx, &|v| {
-            v.agent() == Some(CLIAgent::Claude)
-                && screen_has(v, '❯')
-                && v.terminal
-                    .term
-                    .lock()
-                    .mode()
-                    .contains(TermMode::BRACKETED_PASTE)
-        });
-        let rows = cx.update(|cx| view.read(cx).terminal.size().rows);
-
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| v.toggle_composer(window, cx));
-            })
-            .unwrap();
-        draw(cx);
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| {
-                    assert!(
-                        v.composer_shown(),
-                        "the input is on screen, so the box is over it"
-                    );
-                    let input = v.composer.as_ref().unwrap().input.clone();
-                    assert!(
-                        input.read(cx).focus_handle(cx).is_focused(window),
-                        "opening the box puts the caret in it"
-                    );
-                    input.update(cx, |s, cx| s.set_value("one\ntwo", window, cx));
-                });
-            })
-            .unwrap();
-        assert_eq!(
-            cx.update(|cx| view.read(cx).terminal.size().rows),
-            rows,
-            "laid over the input, the box leaves the grid its rows"
-        );
-
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| v.submit_composer(window, cx));
-            })
-            .unwrap();
-        draw(cx);
-        assert_eq!(next_input(&daemon), b"\x1b[200~one\ntwo\x1b[201~");
-        assert_eq!(next_input(&daemon), b"\r", "Enter goes as its own write");
-        assert_eq!(
-            cx.update(|cx| view
-                .read(cx)
-                .composer
-                .as_ref()
-                .unwrap()
-                .input
-                .read(cx)
-                .value()),
-            "",
-            "a sent message leaves the box"
-        );
-
-        // A click on the grid takes the keyboard out of the box, and it
-        // stays out: the box does not pull it back on the next frame.
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| window.focus(&v.focus_handle, cx));
-            })
-            .unwrap();
-        draw(cx);
-        draw(cx);
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, _| {
-                    assert!(
-                        v.focus_handle.is_focused(window),
-                        "the keyboard stays where the click put it"
-                    );
-                    assert!(!v.composer_focused);
-                });
-            })
-            .unwrap();
-
-        // A paste at the grid is for the input under the box: it goes into
-        // the box, and the keyboard with it — never unseen into the agent.
-        view.update(cx, |v, cx| v.paste("pasted\nhere".into(), cx));
-        draw(cx);
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| {
-                    let input = v.composer.as_ref().unwrap().input.clone();
-                    assert_eq!(input.read(cx).value(), "pasted\nhere");
-                    assert!(input.read(cx).focus_handle(cx).is_focused(window));
-                    input.update(cx, |s, cx| s.set_value("", window, cx));
-                });
-            })
-            .unwrap();
-
-        daemon.send(
-            // A picker takes the input's place. Past the grace period the box
-            // steps aside and the keyboard goes to the TUI.
-            DaemonMsg::Output(
-                b"\x1b[2J\x1b[H Select model\r\n \xe2\x9d\xaf 1. Opus\r\n   2. Sonnet".to_vec(),
-            ),
-        );
-        wait_for(cx, &|v| !screen_has(v, '─'));
-        draw(cx);
-        std::thread::sleep(super::super::composer::STEP_ASIDE_AFTER);
-        draw(cx);
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, _| {
-                    assert!(!v.composer_shown(), "the picker is not covered");
-                    assert!(
-                        v.focus_handle.is_focused(window),
-                        "the picker has the keyboard"
-                    );
-                });
-            })
-            .unwrap();
-
-        daemon.send(
-            // The input comes back, and so do the box and its caret.
-            DaemonMsg::Output(input.clone().into_bytes()),
-        );
-        wait_for(cx, &|v| screen_has(v, '─'));
-        draw(cx);
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| {
-                    assert!(v.composer_shown());
-                    let input = v.composer.as_ref().unwrap().input.clone();
-                    assert!(input.read(cx).focus_handle(cx).is_focused(window));
-                });
-            })
-            .unwrap();
-
-        daemon.send(
-            // A question the hooks report steps it aside at once, and nothing in
-            // the box is sent as the answer.
-            DaemonMsg::AgentStatus(Some(AgentSessionState {
-                status: AgentStatus::Waiting,
-                rich: true,
-                ..Default::default()
-            })),
-        );
-        wait_for(cx, &|v| {
-            v.agent_session()
-                .is_some_and(|s| s.status == AgentStatus::Waiting)
-        });
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| {
-                    let input = v.composer.as_ref().unwrap().input.clone();
-                    input.update(cx, |s, cx| s.set_value("yes", window, cx));
-                    v.submit_composer(window, cx);
-                });
-            })
-            .unwrap();
-        draw(cx);
-        assert_eq!(
-            next_input_until_timeout(&daemon),
-            None,
-            "a question in the TUI is not answered from the box"
-        );
-        assert!(cx.update(|cx| !view.read(cx).composer_shown()));
-        assert_eq!(
-            cx.update(|cx| view
-                .read(cx)
-                .composer
-                .as_ref()
-                .unwrap()
-                .input
-                .read(cx)
-                .value()),
-            "yes",
-            "the held message stays in the box"
-        );
-
-        daemon.send(DaemonMsg::Agent(None));
-        wait_for(cx, &|v| v.agent().is_none());
-        draw(cx);
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, _| {
-                    assert!(!v.composer_shown(), "no agent, no box");
-                    assert!(
-                        v.focus_handle.is_focused(window),
-                        "the keyboard goes back to the terminal"
-                    );
-                });
-            })
-            .unwrap();
-    }
-
     /// The selection that seeds the search query is the thing being searched
     /// for — opening the bar must not erase it, and closing the bar must not
     /// either (#584). Only *changing* the query retires it.
@@ -7176,13 +6876,13 @@ mod gpui_tests {
     /// them: `TerminalView` used to listen for `UndoEdit` and `CutText`, and
     /// that lit the Edit menu while the grid was focused. Cmd+Z itself was
     /// swallowed by `handle_cmd_shortcut` consuming `"z"`. Once the search
-    /// field or the composer has the keyboard, the input's own undo, redo
-    /// and cut have to be available.
+    /// field has the keyboard, the input's own undo, redo and cut have to be
+    /// available.
     #[gpui::test]
     fn undo_redo_and_cut_follow_the_search_field(cx: &mut TestAppContext) {
         use gpui_component::input::{Cut, Redo, Undo};
 
-        let (window, view, daemon) = rooted_harness(cx);
+        let (window, view, _daemon) = rooted_harness(cx);
         let edits: &[(&str, &dyn gpui::Action)] =
             &[("undo", &Undo), ("redo", &Redo), ("cut", &Cut)];
 
@@ -7219,47 +6919,6 @@ mod gpui_tests {
                     assert!(
                         window.is_action_available(*action, cx),
                         "{name} must be available while the search field is focused"
-                    );
-                }
-            })
-            .unwrap();
-
-        // An agent whose box docks under the grid: the input is on screen
-        // without a prompt area to cover.
-        daemon.send(DaemonMsg::Agent(Some(
-            crate::core::cli_agent::CLIAgent::Aider,
-        )));
-        for _ in 0..400 {
-            if cx.update(|cx| view.read(cx).agent().is_some()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(
-            cx.update(|cx| view.read(cx).agent().is_some()),
-            "the pane has an agent"
-        );
-
-        window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| {
-                    v.close_search(window, cx);
-                    v.toggle_composer(window, cx);
-                });
-                window.refresh();
-            })
-            .unwrap();
-        window
-            .update(cx, |_, window, cx| {
-                let input = view.read(cx).composer.as_ref().unwrap().input.clone();
-                assert!(
-                    input.read(cx).focus_handle(cx).is_focused(window),
-                    "the composer has the keyboard"
-                );
-                for (name, action) in edits {
-                    assert!(
-                        window.is_action_available(*action, cx),
-                        "{name} must be available while the composer is focused"
                     );
                 }
             })

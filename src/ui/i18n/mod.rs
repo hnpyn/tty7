@@ -51,6 +51,9 @@ thread_local! {
 /// compile.
 macro_rules! l10n_keys {
     ($($key:ident),* $(,)?) => {
+        // C1-b: the composer's strings stay until the follow-up step prunes
+        // them; the variants it was the only user of are unconstructed now.
+        #[allow(dead_code)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum L10nKey { $($key),* }
 

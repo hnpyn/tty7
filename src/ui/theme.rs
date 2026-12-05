@@ -872,6 +872,8 @@ pub(crate) fn floating_surface<T: Styled>(element: T, cx: &App) -> T {
 /// One device pixel: the v4 hairline, 0.5px on a Retina panel and a whole
 /// pixel on a 1x one. A literal `px(0.5)` would be antialiased down to half
 /// its ink on a 1x display, under the contrast floor `divider` is held to.
+// C1-b: the composer was its only caller; kept until the follow-up step decides.
+#[allow(dead_code)]
 pub(crate) fn hairline(window: &Window) -> Pixels {
     px(1. / window.scale_factor().max(1.))
 }

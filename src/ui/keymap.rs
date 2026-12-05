@@ -4,7 +4,7 @@ use crate::core::actions::*;
 use crate::core::config::{Config, KeybindingOverride};
 use crate::terminal::view::{
     AlternatePaste, ClearScrollback, CopyRaw, CopyText, FindInTerminal, FindNext, FindPrevious,
-    InsertNewline, PasteText, ToggleComposer,
+    InsertNewline, PasteText,
 };
 use crate::ui::theme::set_menus;
 
@@ -257,10 +257,6 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
             per_platform("secondary-k", "secondary-shift-k"),
         ),
         ("InsertNewline", INSERT_NEWLINE_DEFAULT),
-        (
-            "ToggleComposer",
-            per_platform("secondary-i", "secondary-shift-i"),
-        ),
         ("CopyText", per_platform("", "ctrl-shift-c")),
         ("CopyRaw", "cmd-alt-c"),
         ("PasteText", paste_text_default()),
@@ -631,7 +627,7 @@ fn keystroke_is_valid(s: &str) -> bool {
 fn action_context(action: &str) -> Option<&'static str> {
     match action {
         "FindInTerminal" | "FindNext" | "FindPrevious" | "ClearScrollback" | "InsertNewline"
-        | "CopyText" | "CopyRaw" | "PasteText" | "ToggleComposer" => Some("Terminal"),
+        | "CopyText" | "CopyRaw" | "PasteText" => Some("Terminal"),
         "AlternatePaste" => Some("Terminal && !alt_screen"),
         _ => None,
     }
@@ -652,7 +648,6 @@ fn make_binding(action: &str, keystroke: &str) -> Option<KeyBinding> {
         "FindPrevious" => KeyBinding::new(keystroke, FindPrevious, context),
         "ClearScrollback" => KeyBinding::new(keystroke, ClearScrollback, context),
         "InsertNewline" => KeyBinding::new(keystroke, InsertNewline, context),
-        "ToggleComposer" => KeyBinding::new(keystroke, ToggleComposer, context),
         "CopyText" => KeyBinding::new(keystroke, CopyText, context),
         "CopyRaw" => KeyBinding::new(keystroke, CopyRaw, context),
         "PasteText" => KeyBinding::new(keystroke, PasteText, context),
