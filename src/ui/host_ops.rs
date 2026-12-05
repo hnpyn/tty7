@@ -1,9 +1,6 @@
-use std::sync::Arc;
-
 use gpui::Context;
 
 use gpui_component::notification::Notification;
-use tty7_core::host::local::LocalHost;
 
 mod blocking {
     use std::collections::VecDeque;
@@ -192,16 +189,21 @@ where
 pub struct HostOps;
 
 impl HostOps {
-    pub fn run<T, E, F, L>(host: Arc<LocalHost>, cx: &mut Context<E>, f: F, land: L)
+    /// Runs `f` on the shared blocking pool and hands its result back to the
+    /// UI thread through `land`.
+    ///
+    /// `f` must be the filesystem (or equally blocking) part of the work: it
+    /// runs off the UI thread, so nothing that touches the disk belongs on
+    /// the caller's side of this call.
+    pub fn run<T, E, F, L>(cx: &mut Context<E>, f: F, land: L)
     where
         E: 'static,
         T: Send + 'static,
-        F: FnOnce(&LocalHost) -> T + Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
         L: FnOnce(&mut E, T, &mut Context<E>) + 'static,
     {
-        tty7_core::host::register_ui_thread();
         cx.spawn(async move |this, cx| {
-            let Some(out) = off_thread(move || f(&host)).await else {
+            let Some(out) = off_thread(f).await else {
                 return;
             };
             let _ = this.update(cx, |view, cx| land(view, out, cx));

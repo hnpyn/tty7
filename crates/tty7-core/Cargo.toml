@@ -2,7 +2,7 @@
 name = "tty7-core"
 version.workspace = true
 edition.workspace = true
-description = "tty7's framework-free core: local PTY panes, shell integration, and the file host the window uses"
+description = "tty7's framework-free core: local PTY panes, shell integration, and terminal state"
 repository = "https://github.com/l0ng-ai/tty7"
 license = "Apache-2.0"
 publish = false
@@ -14,9 +14,6 @@ anyhow.workspace = true
 log.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
-
-# Gitignore matching for the prompt composer's `@` file completion (`core::gitignore`).
-ignore = "0.4"
 
 # Cross-platform PTY: a Unix pty on Unix, ConPTY on Windows.
 portable-pty = "0.8"

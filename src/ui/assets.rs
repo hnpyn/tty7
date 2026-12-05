@@ -19,10 +19,9 @@ impl AssetSource for Assets {
 
 /// Art this window draws itself, in place of gpui-component's stock glyph.
 ///
-/// `IconName::Plus` and the composer paths `icons/file.svg` /
-/// `icons/image.svg` load through here. `image.svg` is not in the stock set,
-/// so dropping it would make that path resolve to nothing. Every other name
-/// falls through to stock.
+/// `icons/file.svg` and `icons/image.svg` are bundled here too; `image.svg`
+/// is not in the stock set, so dropping it would make that path resolve to
+/// nothing. Every other name falls through to stock.
 fn bundled_icon(path: &str) -> Option<&'static [u8]> {
     let bytes: &'static [u8] = match path {
         "icons/plus.svg" => include_bytes!("../../assets/icons/plus.svg"),

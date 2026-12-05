@@ -523,17 +523,6 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     tty7_core::core::paste::paste_bytes(text.as_bytes(), bracketed)
 }
 
-/// Whether a single line can be sent as raw keystrokes rather than a bracketed
-/// paste. Control characters are out: under a bracketed paste the receiver
-/// inserts every byte literally, but delivered raw each one hits a binding
-/// (Tab completes, `^C` abandons the line). A line past 512 bytes is pasted
-/// too, so a long command does not pay a per-keystroke redraw.
-// C1-b: the composer was its only caller; kept until the follow-up step decides.
-#[allow(dead_code)]
-pub(super) fn types_cleanly(line: &str) -> bool {
-    line.len() <= 512 && !line.chars().any(char::is_control)
-}
-
 fn trim_trailing_spaces(text: &str) -> String {
     text.split('\n')
         .map(|line| line.trim_end_matches([' ', '\t']))
@@ -560,13 +549,6 @@ fn clipboard_paths(item: &ClipboardItem) -> Vec<std::path::PathBuf> {
 pub(super) fn pasted_paths_text(paths: &[String], shell: Option<&str>) -> String {
     let words: Vec<String> = paths.iter().map(|p| quote_for_shell(p, shell)).collect();
     format!("{} ", words.join(" "))
-}
-
-/// Whether the clipboard carries files rather than (only) text.
-// C1-b: the composer was its only caller; kept until the follow-up step decides.
-#[allow(dead_code)]
-pub(super) fn clipboard_has_paths(item: &ClipboardItem) -> bool {
-    !clipboard_paths(item).is_empty()
 }
 
 fn write_clipboard_image(img: &gpui::Image) -> Option<std::path::PathBuf> {
@@ -597,74 +579,6 @@ fn write_clipboard_image(img: &gpui::Image) -> Option<std::path::PathBuf> {
 /// this machine's screenshot no matter what the local OS is.
 fn stages_clipboard_image(is_remote: bool) -> bool {
     cfg!(not(target_os = "macos")) || is_remote
-}
-
-/// The Windows spelling of a WSL pane's POSIX cwd. The distro's `\\wsl$`
-/// share is how a local `read_dir` can list a directory this process cannot
-/// reach natively.
-///
-/// Everything stays on the share, `/mnt/<drive>` included. Mapping the
-/// automount back to the drive letter would list faster, but an absolute
-/// word completes against its *cwd's* path prefix (`resolve_dir` keeps the
-/// prefix when a rooted word lands on it) — so a drive-spelled cwd would send
-/// `ls /etc<Tab>` to `C:\etc` instead of the distro's `/etc`. One prefix,
-/// One meaning. A distro name with a path separator cannot name a share.
-// C1-b: the composer's file completion was the only caller; kept for the Files
-// panel follow-up.
-#[allow(dead_code)]
-fn wsl_share_path(distro: &str, posix: &str) -> Option<std::path::PathBuf> {
-    if distro.is_empty() || distro.contains(['\\', '/']) {
-        return None;
-    }
-    let rest = posix.strip_prefix('/')?;
-    Some(std::path::PathBuf::from(format!(
-        r"\\wsl$\{distro}\{}",
-        rest.replace('/', "\\")
-    )))
-}
-
-/// The distro whose `\\wsl$` share holds a pane's filesystem, or `None` when
-/// the pane is not a WSL one and Tab belongs to the shell.
-///
-/// A pane that runs `wsl.exe` is tagged by its remote context. Only this
-/// machine's panes may take the share; a remote host's same-named distro
-/// would list the wrong files.
-// C1-b: only the composer's file completion used this; kept for the Files panel.
-#[allow(dead_code)]
-fn wsl_share_distro(remote: Option<&crate::daemon::protocol::RemoteContext>) -> Option<String> {
-    let remote = remote?;
-    (remote.kind == crate::daemon::protocol::RemoteKind::Wsl).then(|| remote.target.clone())
-}
-
-/// The directory the Files panel lists for a pane, spelled so the pane's
-/// host can read it — `None` when no spelling can.
-///
-/// A cwd the host resolves natively is used as-is. Past that, only a pane
-/// whose files sit in a WSL distro on this machine has another way in: its
-/// POSIX cwd goes through the distro's `\\wsl$` share (#896 — handed to a
-/// local `read_dir` raw, `/home/me` is `C:\home\me`, and the panel showed
-/// "Could not be read"). A cwd that is already a Windows path came from the
-/// Windows side of the pane and is readable as it stands. Anything else — a
-/// shell ssh'd onward to a machine tty7 has no link to — has no spelling
-/// here, and rooting the tree at it could only list nothing or the wrong
-/// machine's files.
-// C1-b: only the composer's file completion used this; kept for the Files panel.
-#[allow(dead_code)]
-fn files_cwd(
-    host_cwd: Option<std::path::PathBuf>,
-    wsl_distro: Option<&str>,
-    cwd: Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
-    if host_cwd.is_some() {
-        return host_cwd;
-    }
-    let distro = wsl_distro?;
-    let cwd = cwd?;
-    let spelled = cwd.to_string_lossy();
-    match spelled.starts_with('/') {
-        true => wsl_share_path(distro, &spelled),
-        false => Some(cwd),
-    }
 }
 
 fn transcode_to_png(bytes: &[u8], format: gpui::ImageFormat) -> Option<Vec<u8>> {
@@ -1044,10 +958,6 @@ impl TerminalView {
         self.remote_context().is_none()
     }
 
-    pub fn host(&self) -> Option<std::sync::Arc<tty7_core::host::local::LocalHost>> {
-        Some(tty7_core::host::local::LocalHost::shared())
-    }
-
     pub fn host_cwd(&self) -> Option<std::path::PathBuf> {
         self.cwd_is_on_host().then(|| self.cwd())?
     }
@@ -1126,26 +1036,8 @@ impl TerminalView {
     }
 
     /// [`Self::effective_cwd`], restricted to paths this machine can act on.
-    /// Callers hand the result to [`tty7_core::host::local::LocalHost`].
     pub fn effective_host_cwd(&self) -> Option<std::path::PathBuf> {
         self.git_status_cwd.clone().or_else(|| self.host_cwd())
-    }
-
-    /// The directory the Files panel roots its tree at — see [`files_cwd`].
-    ///
-    /// Follows a coding agent the way [`Self::effective_cwd`] does. A WSL
-    /// pane gets no `git_status_cwd` (its paths are not its host's), so the
-    /// agent's own cwd is read here directly before the shell's.
-    // C1-b: kept for the Files panel follow-up; no caller since the composer went.
-    #[allow(dead_code)]
-    pub fn files_cwd(&self) -> Option<std::path::PathBuf> {
-        let distro = wsl_share_distro(self.terminal.remote_context().as_ref());
-        let cwd = self
-            .terminal
-            .agent_session()
-            .and_then(|s| s.cwd)
-            .or_else(|| self.cwd());
-        files_cwd(self.effective_host_cwd(), distro.as_deref(), cwd)
     }
 
     /// Takes a title the program set, and gives it to the tab only once it has
@@ -2952,17 +2844,18 @@ impl TerminalView {
         {
             return;
         }
-        let Some(host) = self.host() else {
-            return;
-        };
         self.link_repo_root_pending = true;
         let cwd = cwd.to_path_buf();
+        let probe = cwd.clone();
         crate::ui::host_ops::HostOps::run(
-            host,
             cx,
-            {
-                let cwd = cwd.clone();
-                move |h| h.repo_root(&cwd).ok().flatten()
+            // The repository root is the nearest ancestor holding `.git`.
+            // Walking up the tree is disk IO, so it stays off the UI thread.
+            move || {
+                probe
+                    .ancestors()
+                    .find(|a| a.join(".git").exists())
+                    .map(std::path::Path::to_path_buf)
             },
             move |view, root, cx| {
                 view.link_repo_root_pending = false;
@@ -3575,10 +3468,7 @@ mod tests {
         SelectEndCopy, WheelRoute, clipboard_paths, compose_notification_title, cwd_is_on_host,
         link_path_style,
     };
-    use super::{
-        TitleSettle, files_cwd, settle_title, stages_clipboard_image, wsl_share_distro,
-        wsl_share_path,
-    };
+    use super::{TitleSettle, settle_title, stages_clipboard_image};
     use super::{
         drag_scroll_step, encode_mouse, expand_file_command_template, fallback_chain,
         focus_report_bytes, paste_bytes, select_end_copy, should_show_context_menu,
@@ -3587,8 +3477,6 @@ mod tests {
     use alacritty_terminal::term::TermMode;
     use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Modifiers};
     use std::path::{Path, PathBuf};
-
-    use crate::daemon::protocol::RemoteKind;
 
     #[test]
     fn a_title_the_tab_already_shows_drops_the_one_that_was_waiting() {
@@ -3668,27 +3556,6 @@ mod tests {
         assert_eq!(compose_notification_title(None, None, None), "ntty7");
     }
 
-    fn wsl_context(distro: &str) -> crate::daemon::protocol::RemoteContext {
-        crate::daemon::protocol::RemoteContext {
-            kind: RemoteKind::Wsl,
-            argv: Vec::new(),
-            target: distro.to_string(),
-        }
-    }
-
-    #[test]
-    fn a_wsl_exe_pane_on_this_machine_completes_over_its_own_share() {
-        assert_eq!(
-            wsl_share_distro(Some(&wsl_context("Ubuntu-24.04"))),
-            Some("Ubuntu-24.04".to_string())
-        );
-    }
-
-    #[test]
-    fn panes_with_no_distro_of_their_own_have_no_share() {
-        assert_eq!(wsl_share_distro(None), None);
-    }
-
     #[test]
     fn a_remote_pane_stages_its_clipboard_image_on_every_platform() {
         // The SYN path leans on the agent sharing a clipboard with the pane,
@@ -3704,87 +3571,6 @@ mod tests {
             stages_clipboard_image(false),
             cfg!(not(target_os = "macos"))
         );
-    }
-
-    #[test]
-    fn a_wsl_cwd_gets_a_windows_spelling_the_completion_engine_can_list() {
-        let share = |posix: &str| wsl_share_path("Ubuntu-24.04", posix);
-
-        // A distro-native path goes through the share.
-        assert_eq!(
-            share("/home/me/repo"),
-            Some(PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\me\repo"))
-        );
-        assert_eq!(share("/"), Some(PathBuf::from(r"\\wsl$\Ubuntu-24.04\")));
-
-        // The automount stays on the share too: a drive-spelled cwd would
-        // send an absolute word (`ls /etc<Tab>`) to `C:\etc` instead of the
-        // distro's /etc, because a rooted word completes against its cwd's
-        // path prefix.
-        assert_eq!(
-            share("/mnt/c/Users/me"),
-            Some(PathBuf::from(r"\\wsl$\Ubuntu-24.04\mnt\c\Users\me"))
-        );
-
-        // No absolute POSIX path, no translation — and a distro name that
-        // could break out of the share is refused outright.
-        assert_eq!(share("relative/path"), None);
-        assert_eq!(wsl_share_path("", "/home/me"), None);
-        assert_eq!(wsl_share_path(r"evil\distro", "/home/me"), None);
-        assert_eq!(wsl_share_path("evil/distro", "/home/me"), None);
-    }
-
-    /// #896: the Files panel handed a WSL pane's `/home/me` to the local
-    /// `read_dir`, which on Windows is `C:\home\me`. The share is the only
-    /// spelling this machine can list — and drops into the tree land there too.
-    #[test]
-    fn a_wsl_panes_files_root_goes_through_its_distros_share() {
-        assert_eq!(
-            files_cwd(None, Some("Ubuntu"), Some(PathBuf::from("/home/me/repo"))),
-            Some(PathBuf::from(r"\\wsl$\Ubuntu\home\me\repo"))
-        );
-        assert_eq!(
-            files_cwd(None, Some("Ubuntu"), Some(PathBuf::from("/mnt/c/Users/me"))),
-            Some(PathBuf::from(r"\\wsl$\Ubuntu\mnt\c\Users\me"))
-        );
-    }
-
-    /// A cwd the host resolves itself — a local shell, a workspace pane on its
-    /// own server, a WSL workspace's distro daemon — is never rewritten.
-    #[test]
-    fn a_cwd_on_the_panes_own_host_roots_the_tree_as_is() {
-        let native = Some(PathBuf::from("/home/me/repo"));
-        assert_eq!(files_cwd(native.clone(), None, None), native);
-        assert_eq!(
-            files_cwd(
-                native.clone(),
-                Some("Ubuntu"),
-                Some(PathBuf::from("/elsewhere"))
-            ),
-            native
-        );
-    }
-
-    /// wsl.exe's own cwd on the Windows side is already a local path.
-    #[test]
-    fn a_wsl_pane_with_a_windows_cwd_keeps_it() {
-        assert_eq!(
-            files_cwd(None, Some("Ubuntu"), Some(PathBuf::from(r"C:\Users\me"))),
-            Some(PathBuf::from(r"C:\Users\me"))
-        );
-    }
-
-    /// No host spelling and no local distro — a shell ssh'd onward, or a WSL
-    /// pane whose distro could not be named — roots nothing rather than a
-    /// path the tree could only fail to read.
-    #[test]
-    fn a_cwd_no_host_can_read_roots_nothing() {
-        assert_eq!(files_cwd(None, None, Some(PathBuf::from("/home/me"))), None);
-        assert_eq!(
-            files_cwd(None, Some(""), Some(PathBuf::from("/home/me"))),
-            None
-        );
-        assert_eq!(files_cwd(None, Some("Ubuntu"), None), None);
     }
 
     #[test]

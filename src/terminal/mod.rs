@@ -2,10 +2,6 @@ mod boxdraw;
 mod color_scheme;
 mod command_cursor;
 pub mod element;
-// C1-b: the file index outlives its only consumer (the composer) until the
-// follow-up step either reuses or removes it.
-#[allow(dead_code)]
-pub(crate) mod files;
 pub mod fps;
 pub(crate) mod images;
 pub mod input;
