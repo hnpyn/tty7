@@ -1060,9 +1060,14 @@ const DELETE_FRAME_WITH_CELLS_LEN: usize = DELETE_FRAME_LEN + 2 * 4;
 
 /// Legacy byte length of an [`ImagePlacement::encode`] frame without crop/offset fields.
 const LEGACY_PLACEMENT_FRAME_LEN: usize = 5 * 4 + 1;
-/// Full byte length of an [`ImagePlacement::encode`] frame: legacy 21 bytes plus
-/// six `u32` crop/offset fields (`src_x`, `src_y`, `src_w`, `src_h`, `cell_x`, `cell_y`).
+/// Full byte length of an [`ImagePlacement::encode`] frame without the trailing
+/// `quiet` byte: legacy 21 bytes plus six `u32` crop/offset fields (`src_x`,
+/// `src_y`, `src_w`, `src_h`, `cell_x`, `cell_y`). Peers built before the
+/// acknowledgement work send frames of exactly this length.
 const PLACEMENT_FRAME_LEN: usize = LEGACY_PLACEMENT_FRAME_LEN + 6 * 4;
+/// Current byte length: the full frame plus the `q=` byte the sender set, so
+/// the client can honor quiet replies for the placement's acknowledgement.
+const PLACEMENT_FRAME_WITH_QUIET_LEN: usize = PLACEMENT_FRAME_LEN + 1;
 
 /// A delete request distilled from an `a=d` command, in the compact form the
 /// daemon forwards to the client's image store. Carries the `d=` selector byte
@@ -1159,6 +1164,9 @@ pub struct ImagePlacement {
     pub src_h: u32,
     pub cell_x: u32,
     pub cell_y: u32,
+    /// `q=` — how much of the placement acknowledgement the sender asked to
+    /// suppress (`1` = success only, `2` = everything).
+    pub quiet: u8,
 }
 
 impl ImagePlacement {
@@ -1176,13 +1184,15 @@ impl ImagePlacement {
             src_h: c.src_h,
             cell_x: c.cell_x,
             cell_y: c.cell_y,
+            quiet: c.quiet,
         }
     }
 
-    /// A 45-byte frame: five `u32` fields (LE), the `U=1` flag byte, then six
-    /// `u32` crop/offset fields (`src_x`, `src_y`, `src_w`, `src_h`, `cell_x`, `cell_y`).
+    /// A 46-byte frame: five `u32` fields (LE), the `U=1` flag byte, six `u32`
+    /// crop/offset fields (`src_x`, `src_y`, `src_w`, `src_h`, `cell_x`,
+    /// `cell_y`), then the `q=` byte.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(PLACEMENT_FRAME_LEN);
+        let mut out = Vec::with_capacity(PLACEMENT_FRAME_WITH_QUIET_LEN);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.number.to_le_bytes());
         out.extend_from_slice(&self.placement.to_le_bytes());
@@ -1195,11 +1205,14 @@ impl ImagePlacement {
         out.extend_from_slice(&self.src_h.to_le_bytes());
         out.extend_from_slice(&self.cell_x.to_le_bytes());
         out.extend_from_slice(&self.cell_y.to_le_bytes());
+        out.push(self.quiet);
         out
     }
 
-    /// Decodes either a full 45-byte frame (or longer future extension) or a
-    /// legacy 21-byte frame (with crop/offset fields defaulting to 0).
+    /// Decodes the current 46-byte frame, a 45-byte frame from a peer that
+    /// predates the `quiet` byte, or the legacy 21-byte frame (crop/offset and
+    /// quiet defaulting to 0). Longer frames are accepted for future
+    /// extensions; trailing bytes beyond the quiet byte are ignored.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         let (src_x, src_y, src_w, src_h, cell_x, cell_y) = if bytes.len() >= PLACEMENT_FRAME_LEN {
@@ -1229,7 +1242,46 @@ impl ImagePlacement {
             src_h,
             cell_x,
             cell_y,
+            quiet: bytes.get(PLACEMENT_FRAME_LEN).copied().unwrap_or(0),
         })
+    }
+
+    /// The acknowledgement an `a=p` owes its sender, or `None` when the
+    /// sender asked for silence.
+    ///
+    /// kitty answers `OK` when the placement's image exists and `ENOENT` when
+    /// it does not. `q=1` suppresses only the success reply and `q=2`
+    /// suppresses both — the same quiet rules `a=q` uses. The reply echoes
+    /// the addressing keys the command carried (`i=`, `I=`, `p=`) because
+    /// senders correlate answers by them.
+    pub fn acknowledgement(&self, present: bool) -> Option<String> {
+        if self.quiet >= 2 || (self.quiet == 1 && present) {
+            return None;
+        }
+        let mut out = String::from("\x1b_G");
+        let mut sep = "";
+        if self.id != 0 {
+            out.push_str(&format!("{sep}i={}", self.id));
+            sep = ",";
+        }
+        if self.number != 0 {
+            out.push_str(&format!("{sep}I={}", self.number));
+            sep = ",";
+        }
+        if self.placement != 0 {
+            out.push_str(&format!("{sep}p={}", self.placement));
+        }
+        out.push(';');
+        if present {
+            out.push_str("OK");
+        } else {
+            out.push_str(&format!(
+                "ENOENT:Put command refers to non-existent image with id: {} and number: {}",
+                self.id, self.number
+            ));
+        }
+        out.push_str("\x1b\\");
+        Some(out)
     }
 }
 
@@ -2141,6 +2193,7 @@ mod tests {
                 src_h: 22,
                 cell_x: 3,
                 cell_y: 4,
+                quiet: 2,
             }))
         );
         // Without `i=` or `I=`, a bare `a=p` has nothing to target and is dropped.
@@ -2456,7 +2509,7 @@ mod tests {
             let ctrl = Control::parse(cmd).unwrap();
             let place = ImagePlacement::from_control(&ctrl);
             let encoded = place.encode();
-            assert_eq!(encoded.len(), PLACEMENT_FRAME_LEN);
+            assert_eq!(encoded.len(), PLACEMENT_FRAME_WITH_QUIET_LEN);
             assert_eq!(ImagePlacement::decode(&encoded), Some(place));
             // Legacy 21-byte frame decodes with zeroed crop/offset fields.
             assert_eq!(
@@ -2468,16 +2521,67 @@ mod tests {
                     src_h: 0,
                     cell_x: 0,
                     cell_y: 0,
+                    quiet: 0,
                     ..place
                 })
             );
-            // Truncated legacy or truncated extended frames are rejected.
+            // A 45-byte frame from a peer without the quiet byte still decodes.
+            assert_eq!(
+                ImagePlacement::decode(&encoded[..PLACEMENT_FRAME_LEN]),
+                Some(ImagePlacement { quiet: 0, ..place })
+            );
+            // Truncated legacy or truncated crop/offset frames are rejected.
             assert_eq!(
                 ImagePlacement::decode(&encoded[..LEGACY_PLACEMENT_FRAME_LEN - 1]),
                 None
             );
-            assert_eq!(ImagePlacement::decode(&encoded[..encoded.len() - 1]), None);
+            assert_eq!(
+                ImagePlacement::decode(&encoded[..PLACEMENT_FRAME_LEN - 1]),
+                None
+            );
+            // Longer frames are a future extension; trailing bytes are ignored.
+            let mut longer = encoded.clone();
+            longer.extend_from_slice(&[0xaa, 0xbb]);
+            assert_eq!(ImagePlacement::decode(&longer), Some(place));
         }
+    }
+
+    #[test]
+    fn placement_acknowledgements_follow_kitty_and_honor_quiet() {
+        let placed = |quiet: u8| ImagePlacement {
+            id: 42,
+            number: 0,
+            placement: 7,
+            quiet,
+            ..Default::default()
+        };
+        assert_eq!(
+            placed(0).acknowledgement(true).as_deref(),
+            Some("\x1b_Gi=42,p=7;OK\x1b\\")
+        );
+        assert_eq!(
+            placed(0).acknowledgement(false).as_deref(),
+            Some(
+                "\x1b_Gi=42,p=7;ENOENT:Put command refers to non-existent image with id: 42 and number: 0\x1b\\"
+            )
+        );
+        // q=1 silences success but still reports failure; q=2 silences both.
+        assert_eq!(placed(1).acknowledgement(true), None);
+        assert!(placed(1).acknowledgement(false).is_some());
+        assert_eq!(placed(2).acknowledgement(true), None);
+        assert_eq!(placed(2).acknowledgement(false), None);
+
+        // A number-addressed placement echoes `I=` instead of `i=`.
+        let by_number = ImagePlacement {
+            id: 0,
+            number: 9,
+            placement: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            by_number.acknowledgement(true).as_deref(),
+            Some("\x1b_GI=9;OK\x1b\\")
+        );
     }
 
     #[test]

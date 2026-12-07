@@ -962,8 +962,21 @@ impl RemoteTerminal {
                                         };
                                         anchor
                                     };
-                                    if image_decoder.place(placement, anchor_row, anchor_col) {
+                                    let outcome =
+                                        image_decoder.place(placement, anchor_row, anchor_col);
+                                    if outcome.visible {
                                         proxy.send_event(AlacEvent::Wakeup);
+                                    }
+                                    // Senders may wait on the placement's
+                                    // acknowledgement: kitty answers every
+                                    // `a=p` that names an image with `OK` or
+                                    // `ENOENT`, and the placement's `q=` decides
+                                    // how much of that to suppress. The reply
+                                    // travels back through the PTY, the same
+                                    // route the query answers take.
+                                    let reply = placement.acknowledgement(outcome.present);
+                                    if let Some(reply) = reply {
+                                        proxy.send_event(AlacEvent::PtyWrite(reply));
                                     }
                                 }
                             }
@@ -2871,6 +2884,89 @@ mod tests {
         assert_eq!(
             (t.grid().cursor.point.line.0, t.grid().cursor.point.column.0),
             (2, 4)
+        );
+    }
+
+    #[test]
+    fn place_acknowledgements_answer_ok_or_enoent_and_honor_quiet() {
+        use tty7_core::core::kitty_graphics::{Image, ImagePlacement, WireFormat};
+
+        crate::core::config::pin_test_config_dir();
+        let (term, daemon_side) = RemoteTerminal::from_pipe(
+            TermSize::new(80, 24),
+            crate::terminal::remote::PtySource::local(),
+        );
+
+        // The upload is still queued when its placement arrives: the image is
+        // on its way, so the answer is OK even before decode finishes.
+        let img = Image {
+            id: 42,
+            number: 0,
+            placement: 0,
+            width: 1,
+            height: 1,
+            cols: 0,
+            rows: 0,
+            data: vec![0xff, 0, 0, 0xff],
+            format: WireFormat::Rgba,
+            compressed: false,
+            display: false,
+            unicode_placeholder: false,
+        };
+        daemon_side.send(DaemonMsg::Image(img.encode_frame()));
+        let placed = ImagePlacement {
+            id: 42,
+            placement: 9,
+            cols: 4,
+            rows: 1,
+            ..Default::default()
+        };
+        daemon_side.send(DaemonMsg::PlaceImage(placed.encode()));
+        // Nothing ever named id 99: ENOENT.
+        let missing = ImagePlacement {
+            id: 99,
+            ..Default::default()
+        };
+        daemon_side.send(DaemonMsg::PlaceImage(missing.encode()));
+        // q=1 asks for silence on success; q=2 silences errors too.
+        daemon_side.send(DaemonMsg::PlaceImage(
+            ImagePlacement {
+                id: 42,
+                quiet: 1,
+                ..Default::default()
+            }
+            .encode(),
+        ));
+        daemon_side.send(DaemonMsg::PlaceImage(
+            ImagePlacement {
+                id: 99,
+                quiet: 2,
+                ..Default::default()
+            }
+            .encode(),
+        ));
+
+        let mut writes = Vec::new();
+        for _ in 0..200 {
+            while let Ok(ev) = term.events.try_recv() {
+                if let AlacEvent::PtyWrite(text) = ev {
+                    writes.push(text);
+                }
+            }
+            if writes.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            writes.len(),
+            2,
+            "exactly one OK and one ENOENT, quieted replies stay silent: {writes:?}"
+        );
+        assert_eq!(writes[0], "\x1b_Gi=42,p=9;OK\x1b\\");
+        assert_eq!(
+            writes[1],
+            "\x1b_Gi=99;ENOENT:Put command refers to non-existent image with id: 99 and number: 0\x1b\\"
         );
     }
 

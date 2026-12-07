@@ -2676,6 +2676,16 @@ struct DirectImageLayout {
 /// Compute destination bounds and optional GPU scissor clip for a direct
 /// (`U=0`) kitty graphics placement, honoring `x/y/w/h` source cropping,
 /// `X/Y` sub-cell pixel offsets, and single-dimension `c=`/`r=` aspect ratios.
+///
+/// With both `c=` and `r=` the source rect is mapped onto the cell box
+/// linearly, one scale per axis — a stretch when the aspects differ. That is
+/// what kitty's renderer and ghostty actually do for direct placements (the
+/// "letterboxed/pillarboxed" wording in kitty's docs describes the Unicode
+/// placeholder path, which is `kitty_placeholder.rs`, not this one). The
+/// per-axis mapping is also what lets a sender slice one image into clipped
+/// rectangles (`a=p` with `x/y/w/h`, e.g. herdr) and have the pieces line up:
+/// every slice must share the same horizontal/vertical scale. A uniform fit
+/// would break that reassembly; change this only together with those senders.
 fn direct_image_layout(
     img: &super::images::PlacedImage,
     history_size: usize,

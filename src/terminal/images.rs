@@ -663,6 +663,17 @@ impl FrameSpan {
     }
 }
 
+/// What an `a=p` placement resolved to, for the sender's acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacementOutcome {
+    /// Visible placement state changed; the view should repaint.
+    pub visible: bool,
+    /// The image the placement names is known: stored now, or an upload of it
+    /// is still queued/decoding. kitty answers such a placement with `OK` and
+    /// an unknown one with `ENOENT`.
+    pub present: bool,
+}
+
 /// A pane's image store, shared between the reader/decode threads (writers) and
 /// the paint path (reader).
 #[derive(Clone, Default)]
@@ -874,16 +885,19 @@ impl ImageStore {
     ///   `(anchor_row, anchor_col)`, or buffers it in `pending_placements` if the
     ///   image has not finished decoding yet.
     ///
-    /// Returns `true` when the visible placement state changed and a repaint is
-    /// warranted.
+    /// Returns whether the visible placement state changed and whether the
+    /// placement's image is known, so the caller can answer the sender.
     fn place_from_command(
         &self,
         placement: ImagePlacement,
         anchor_row: i64,
         anchor_col: usize,
-    ) -> bool {
+    ) -> PlacementOutcome {
         let Ok(mut inner) = self.0.lock() else {
-            return false;
+            return PlacementOutcome {
+                visible: false,
+                present: false,
+            };
         };
 
         if placement.unicode_placeholder {
@@ -891,10 +905,23 @@ impl ImageStore {
                 placement.id
             } else {
                 match inner.find_stored_key(0, placement.number) {
+                    // An `I=` that resolves to nothing is as absent as an
+                    // unknown `i=`; answer ENOENT rather than registering a
+                    // placement that can never paint.
+                    None => {
+                        return PlacementOutcome {
+                            visible: false,
+                            present: false,
+                        };
+                    }
                     Some(id) => id,
-                    None => return false,
                 }
             };
+            // A `U=1` placement may arrive before its image (the virtual
+            // placement is registered either way), but the acknowledgement
+            // still follows the store: kitty replies ENOENT when the image
+            // does not exist, and a sender that retransmits is harmless here.
+            let present = inner.stored.contains_key(&effective_id);
             let seq = inner.next_seq();
             if let Some(stored) = inner.stored.get_mut(&effective_id) {
                 stored.last_used = seq;
@@ -905,15 +932,22 @@ impl ImageStore {
                 placement.cols,
                 placement.rows,
             );
-            return true;
+            return PlacementOutcome {
+                visible: true,
+                present,
+            };
         }
 
         let Some(key) = inner.find_stored_key(placement.id, placement.number) else {
             // Image is not in `stored` yet (e.g. `a=t` is still decoding on
             // `DecodeWorker`). Remember this placement so `insert_image` can
-            // materialize it as soon as decode finishes.
+            // materialize it as soon as decode finishes. The acknowledgement
+            // still reports what the store knows right now.
             inner.enqueue_pending_inner(placement, anchor_row, anchor_col);
-            return false;
+            return PlacementOutcome {
+                visible: false,
+                present: false,
+            };
         };
 
         let seq = inner.next_seq();
@@ -941,7 +975,10 @@ impl ImageStore {
             &mut removed,
         );
         inner.retire_candidates(removed);
-        true
+        PlacementOutcome {
+            visible: true,
+            present: true,
+        }
     }
 
     /// Apply a delete selector with full Kitty lowercase/uppercase semantics:
@@ -1411,9 +1448,12 @@ impl DecodeInbox {
         anchor_row: i64,
         anchor_col: usize,
         store: &ImageStore,
-    ) -> bool {
+    ) -> PlacementOutcome {
         let Ok(state) = self.state.lock() else {
-            return false;
+            return PlacementOutcome {
+                visible: false,
+                present: false,
+            };
         };
         let in_flight_match = state.in_flight.is_some_and(|inf| {
             inf.action != Some(InFlightAction::Cancel)
@@ -1424,7 +1464,12 @@ impl DecodeInbox {
         });
         if in_flight_match || pending_match {
             store.enqueue_pending(placement, anchor_row, anchor_col);
-            return false;
+            // The upload is accepted (queued or decoding), so the image will
+            // exist: kitty would have it in hand at this point and answer OK.
+            return PlacementOutcome {
+                visible: false,
+                present: true,
+            };
         }
         store.place_from_command(placement, anchor_row, anchor_col)
     }
@@ -1748,9 +1793,15 @@ impl DecodeWorker {
         }
     }
 
-    /// Apply an `a=p` placement command. Returns `true` if visible placement
-    /// state changed immediately.
-    pub fn place(&self, placement: ImagePlacement, anchor_row: i64, anchor_col: usize) -> bool {
+    /// Apply an `a=p` placement command and report whether the named image is
+    /// known, so the reader can send kitty's `OK`/`ENOENT` acknowledgement
+    /// and knows whether a repaint is warranted.
+    pub fn place(
+        &self,
+        placement: ImagePlacement,
+        anchor_row: i64,
+        anchor_col: usize,
+    ) -> PlacementOutcome {
         self.inbox
             .place(placement, anchor_row, anchor_col, &self.store)
     }
@@ -2300,7 +2351,11 @@ mod tests {
         assert!(snap.stored(42).is_some(), "a=t must cache the image");
 
         // Now place it via `a=p` (`U=0`).
-        assert!(store.place_from_command(direct_place(42, 0, 3, 12, 6), 10, 4));
+        assert!(
+            store
+                .place_from_command(direct_place(42, 0, 3, 12, 6), 10, 4)
+                .visible
+        );
         let snap = store.snapshot();
         assert_eq!(snap.placed.len(), 1);
         assert_eq!(
@@ -2324,7 +2379,7 @@ mod tests {
         worker.submit(transmit_frame(55));
         entered.wait();
         // `a=p` arrives while `a=t` is still decoding on the worker thread.
-        assert!(!worker.place(direct_place(55, 0, 2, 8, 4), 7, 3));
+        assert!(!worker.place(direct_place(55, 0, 2, 8, 4), 7, 3).visible);
         assert!(store.snapshot().placed.is_empty());
 
         release.wait();
@@ -2361,7 +2416,7 @@ mod tests {
 
         // `a=p, U=0, i=5` arrives while v2 is still decoding: must queue for v2,
         // NOT immediately place stale v1.
-        assert!(!worker.place(direct_place(5, 0, 1, 4, 2), 3, 1));
+        assert!(!worker.place(direct_place(5, 0, 1, 4, 2), 3, 1).visible);
         assert!(store.snapshot().placed.is_empty());
 
         release.wait();
@@ -2383,7 +2438,11 @@ mod tests {
         worker.submit(transmit_frame(100));
         drop(worker);
 
-        assert!(store.place_from_command(virtual_place(100, 11, 20, 10), 0, 0));
+        assert!(
+            store
+                .place_from_command(virtual_place(100, 11, 20, 10), 0, 0)
+                .visible
+        );
         let (data, dims) = store
             .claim_placeholder_if(100, 11, Some)
             .expect("virtual placement (100, 11) should resolve");
@@ -2408,7 +2467,11 @@ mod tests {
         );
 
         // Later re-display with only `a=p` works without re-transmitting.
-        assert!(store.place_from_command(virtual_place(100, 12, 30, 15), 0, 0));
+        assert!(
+            store
+                .place_from_command(virtual_place(100, 12, 30, 15), 0, 0)
+                .visible
+        );
         let (_, dims) = store
             .claim_placeholder_if(100, 12, Some)
             .expect("re-displayed placement (100, 12) should resolve");
@@ -2558,7 +2621,11 @@ mod tests {
         store.place_from_command(virtual_place(1, 1, 2, 2), 0, 0);
 
         // Now place by `I=99` (`id == 0`): must pick most recently uploaded (#2).
-        assert!(store.place_from_command(direct_place(0, 99, 5, 2, 2), 0, 0));
+        assert!(
+            store
+                .place_from_command(direct_place(0, 99, 5, 2, 2), 0, 0)
+                .visible
+        );
         let snap = store.snapshot();
         assert_eq!(snap.placed.len(), 1);
         assert_eq!(snap.placed[0].id, 2);
@@ -2624,7 +2691,7 @@ mod tests {
 
         worker.submit(transmit_frame(66));
         entered.wait();
-        assert!(!worker.place(direct_place(66, 0, 1, 4, 2), 9, 1));
+        assert!(!worker.place(direct_place(66, 0, 1, 4, 2), 9, 1).visible);
         release.wait();
         drop(worker);
 
@@ -2789,11 +2856,11 @@ mod tests {
         };
 
         // Slice 1 arrives before decode finishes (`pending_placements`).
-        assert!(!store.place_from_command(slice1, 8, 112));
+        assert!(!store.place_from_command(slice1, 8, 112).visible);
         let decoded = decode(&mut red_pixel()).unwrap();
         store.insert_image(transmit_frame(7), decoded);
         // Slice 2 arrives after decode finishes (immediate path).
-        assert!(store.place_from_command(slice2, 9, 112));
+        assert!(store.place_from_command(slice2, 9, 112).visible);
 
         let (_, placed) = store.take_paint_state();
         assert_eq!(placed.len(), 2);
@@ -2815,11 +2882,11 @@ mod tests {
         let arc = decoded.0.clone();
         store.insert_image(transmit_frame(1), decoded);
         for placement in 1..=5 {
-            assert!(store.place_from_command(
-                direct_place(1, 0, placement, 1, 1),
-                placement as i64,
-                0
-            ));
+            assert!(
+                store
+                    .place_from_command(direct_place(1, 0, placement, 1, 1), placement as i64, 0)
+                    .visible
+            );
         }
         assert_eq!(store.snapshot().placed.len(), 5, "slices share one texture");
 
@@ -2900,8 +2967,16 @@ mod tests {
         shown.img.display = true;
         shown.img.placement = 1;
         store.insert_image(shown, decode(&mut red_pixel()).unwrap());
-        assert!(store.place_from_command(direct_place(4, 0, 2, 3, 2), 1, 1));
-        assert!(store.place_from_command(virtual_place(4, 9, 2, 2), 0, 0));
+        assert!(
+            store
+                .place_from_command(direct_place(4, 0, 2, 3, 2), 1, 1)
+                .visible
+        );
+        assert!(
+            store
+                .place_from_command(virtual_place(4, 9, 2, 2), 0, 0)
+                .visible
+        );
         assert!(store.snapshot().placed.len() >= 2);
         assert!(store.snapshot().virtual_placement(4, 9).is_some());
 
@@ -2963,7 +3038,11 @@ mod tests {
         shown.img.cols = 2;
         shown.img.rows = 2;
         store.insert_image(shown, decode(&mut red_pixel()).unwrap());
-        assert!(store.place_from_command(direct_place(8, 0, 2, 1, 1), 20, 0));
+        assert!(
+            store
+                .place_from_command(direct_place(8, 0, 2, 1, 1), 20, 0)
+                .visible
+        );
 
         let cursor = DeleteCursor {
             abs_row: 4,
@@ -3137,14 +3216,18 @@ mod tests {
         upload.img.number = 12;
         worker.submit(upload);
         entered.wait();
-        assert!(!worker.place(
-            ImagePlacement {
-                number: 12,
-                ..virtual_place(0, 3, 4, 2)
-            },
-            0,
-            0
-        ));
+        assert!(
+            !worker
+                .place(
+                    ImagePlacement {
+                        number: 12,
+                        ..virtual_place(0, 3, 4, 2)
+                    },
+                    0,
+                    0
+                )
+                .visible
+        );
         assert!(store.snapshot().virtual_placement(0, 3).is_none());
         release.wait();
         drop(worker);
@@ -3167,8 +3250,8 @@ mod tests {
         worker.submit(transmit_frame(1));
         entered.wait();
         worker.submit(transmit_frame(2));
-        assert!(!worker.place(direct_place(2, 0, 1, 2, 2), 3, 4));
-        assert!(!worker.place(virtual_place(2, 1, 2, 2), 0, 0));
+        assert!(!worker.place(direct_place(2, 0, 1, 2, 2), 3, 4).visible);
+        assert!(!worker.place(virtual_place(2, 1, 2, 2), 0, 0).visible);
         for id in 3..70 {
             worker.submit(transmit_frame(id));
         }
@@ -3248,5 +3331,49 @@ mod tests {
         png.extend(chunk(b"IHDR", &ihdr));
         png.extend(chunk(b"IEND", &[]));
         png
+    }
+
+    #[test]
+    fn placement_outcome_reports_whether_the_sender_gets_ok_or_enoent() {
+        let store = ImageStore::new();
+        // A known image: visible placement and an OK answer.
+        store.insert_image(transmit_frame(7), decode(&mut red_pixel()).unwrap());
+        assert_eq!(
+            store.place_from_command(direct_place(7, 0, 1, 2, 1), 0, 0),
+            PlacementOutcome {
+                visible: true,
+                present: true,
+            }
+        );
+        // Nothing names id 9: queued for a future upload, but ENOENT for now.
+        assert_eq!(
+            store.place_from_command(direct_place(9, 0, 1, 2, 1), 0, 0),
+            PlacementOutcome {
+                visible: false,
+                present: false,
+            }
+        );
+        // A `U=1` placement for an unknown id still registers (the store stays
+        // lenient for placeholders), but the acknowledgement says ENOENT.
+        assert_eq!(
+            store.place_from_command(virtual_place(9, 1, 2, 2), 0, 0),
+            PlacementOutcome {
+                visible: true,
+                present: false,
+            }
+        );
+        // An upload still decoding counts as present: the sender gets OK.
+        let (worker, entered, release) = spawn_blocked_worker(store.clone(), false);
+        worker.submit(transmit_frame(55));
+        entered.wait();
+        assert_eq!(
+            worker.place(direct_place(55, 0, 2, 2, 1), 0, 0),
+            PlacementOutcome {
+                visible: false,
+                present: true,
+            }
+        );
+        release.wait();
+        drop(worker);
     }
 }

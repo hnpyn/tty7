@@ -275,6 +275,11 @@ fn merge_placeholder_cells(cells: &[DecodedPlaceholder]) -> Vec<PlaceholderRun> 
 
 /// Compute the full aspect-ratio-preserving image destination bounds and the
 /// run's clipped viewport bounds for a merged [`PlaceholderRun`].
+///
+/// `U=1` placeholders are the one path that letterboxes: the image is fitted
+/// uniformly inside the placement's cell box and centered. That matches
+/// kitty's `grman_put_cell_image` and ghostty's unicode-placeholder layout;
+/// direct (`U=0`) placements stretch instead — see `direct_image_layout`.
 pub(super) fn placeholder_image_layout(
     run: &PlaceholderRun,
     pixel_size: (u32, u32),
