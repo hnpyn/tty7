@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use gpui::Context;
 
 use gpui_component::notification::Notification;
@@ -8,14 +10,35 @@ where
     F: FnOnce() -> T + Send + 'static,
 {
     let (tx, rx) = smol::channel::bounded(1);
+    // The job cannot ride in the spawn closure alone: `Builder::spawn`
+    // consumes the closure even when it fails, and the caller has already
+    // marked its work pending — only `land` clears that. Parking the job in a
+    // slot lets a failed spawn take it back and still produce a result,
+    // instead of wedging the caller's pending state for the pane's lifetime.
+    let job = Arc::new(Mutex::new(Some(f)));
+    let worker_job = Arc::clone(&job);
     let spawned = std::thread::Builder::new()
         .name("tty7-host-op".into())
         .spawn(move || {
-            let _ = tx.send_blocking(f());
+            let job = worker_job
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            if let Some(job) = job {
+                let _ = tx.send_blocking(job());
+            }
         });
     if let Err(e) = spawned {
-        log::warn!("could not start a host-op thread: {e}");
-        return None;
+        // No thread to be had (EAGAIN and friends). Running the job here is
+        // the last resort: the alternative is dropping the result and leaving
+        // the caller pending forever. The probe is a bounded walk, so a short
+        // stall on the caller's thread is the lesser cost.
+        log::warn!("could not start a host-op thread: {e}; running the job inline");
+        let job = job
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        return job.map(|job| job());
     }
     rx.recv().await.ok()
 }
@@ -30,6 +53,12 @@ impl HostOps {
     /// runs off the UI thread, so nothing that touches the disk belongs on
     /// the caller's side of this call.
     ///
+    /// `land` is the caller's only completion path, and `run` keeps it that
+    /// way: if the OS refuses to start the worker thread, `f` runs inline
+    /// instead (see [`off_thread`]). Callers may therefore keep pending
+    /// bookkeeping in `land` — a flag set before calling `run` cannot be left
+    /// dangling by a spawn failure.
+    ///
     /// This executor is sized for low-frequency probes — the only caller is
     /// the `.git` repo-root walk. Each call spawns a thread that ends with the
     /// job. A caller that fires often must build its own bounded executor
@@ -43,6 +72,10 @@ impl HostOps {
     {
         cx.spawn(async move |this, cx| {
             let Some(out) = off_thread(f).await else {
+                // Only reachable when the worker died before delivering (a
+                // panic inside `f`): there is no value to hand `land`. Log it
+                // so a caller whose pending flag stays set is traceable.
+                log::warn!("host-op worker ended without a result");
                 return;
             };
             let _ = this.update(cx, |view, cx| land(view, out, cx));
