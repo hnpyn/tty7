@@ -6727,6 +6727,27 @@ mod tests {
         assert_eq!(n, 1020 + written);
     }
 
+    /// The one byte-level corruption Darwin's pty adds under this test's
+    /// cadence: `ONLCR` duplicates the CR of a `\r\n` when output is drained
+    /// and refilled mid-write. A plain 1024-byte reader under the same cadence
+    /// sees it in roughly one run in seven, so it comes from the kernel, not
+    /// from [`BurstRead`], which only concatenates whole reads. The sibling
+    /// `burst_read_rounds_over_1024_aligned_newlines_do_not_insert_cr` test
+    /// pins the read-ask workaround; here the coalescing is what is under
+    /// test, so fold that one signature away before comparing.
+    #[cfg(all(unix, target_vendor = "apple"))]
+    fn fold_duplicated_cr(bytes: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut rest = bytes.as_slice();
+        while let Some(at) = rest.windows(3).position(|w| w == b"\r\r\n".as_slice()) {
+            out.extend_from_slice(&rest[..at]);
+            out.extend_from_slice(b"\r\n");
+            rest = &rest[at + 3..];
+        }
+        out.extend_from_slice(rest);
+        out
+    }
+
     /// Cooked `cat` of 80-column lines: default termios, `OPOST|ONLCR`. One
     /// `BurstRead` has to come back with many packets, not the first ~1 KiB.
     #[cfg(unix)]
@@ -6850,6 +6871,8 @@ mod tests {
                     got.len(),
                     sizes.lock().unwrap()
                 );
+                #[cfg(target_vendor = "apple")]
+                let got = fold_duplicated_cr(got);
                 assert!(
                     expected.starts_with(&got),
                     "coalesced bytes are not the ONLCR expansion of 80-column lines"
