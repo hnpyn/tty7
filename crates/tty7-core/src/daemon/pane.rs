@@ -953,89 +953,7 @@ struct PaneState {
     cwd: Option<PathBuf>,
     shell: ShellState,
     remote: Option<RemoteContext>,
-    agent: Option<crate::core::cli_agent::CLIAgent>,
-    agent_argv: Option<Vec<String>>,
-    agent_session: Option<crate::core::cli_agent::AgentSessionState>,
-    agent_clock: AgentClock,
     alive: bool,
-}
-
-/// Whether a pending interrupt key is still waiting, and which generation of
-/// hook events it was armed against.
-#[derive(Default)]
-struct AgentClock {
-    /// Bumped by every hook event and every session reset, so a pending
-    /// interrupt can tell whether anything spoke after the key it was armed by.
-    generation: u64,
-    /// An interrupt key is already waiting out [`INTERRUPT_SETTLE`].
-    interrupt_pending: bool,
-}
-
-/// How long after an interrupt key a real hook event still gets to speak
-/// first. Agents that do report an interrupt (Kimi's `Interrupt`, a `Stop`
-/// racing the key) do it well inside this.
-const INTERRUPT_SETTLE: Duration = Duration::from_millis(1000);
-
-/// Whether one input write is the user asking a running agent to stop: a bare
-/// <kbd>Esc</kbd> or <kbd>Ctrl+C</kbd>, in the legacy encoding or in the
-/// kitty keyboard protocol and xterm `modifyOtherKeys` forms a TUI may have
-/// switched the terminal into. Only a whole write counts — the key arrives on
-/// its own, and a paste that happens to hold `0x03` is not a keypress.
-#[cfg(test)]
-fn is_interrupt_key(bytes: &[u8]) -> bool {
-    interrupt_key(bytes).is_some()
-}
-
-/// Which interrupt key one input write is — see [`is_interrupt_key`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InterruptKey {
-    Escape,
-    CtrlC,
-}
-
-/// Whether `bytes` stops `agent`'s turn. Grok Build takes only Ctrl+C for
-/// that: its Esc leaves a running turn running, and counting it would call
-/// the turn over while it still works.
-fn interrupts(agent: Option<crate::core::cli_agent::CLIAgent>, bytes: &[u8]) -> bool {
-    match interrupt_key(bytes) {
-        Some(InterruptKey::Escape) => agent != Some(crate::core::cli_agent::CLIAgent::Grok),
-        Some(InterruptKey::CtrlC) => true,
-        None => false,
-    }
-}
-
-fn interrupt_key(bytes: &[u8]) -> Option<InterruptKey> {
-    match bytes {
-        b"\x1b" => return Some(InterruptKey::Escape),
-        b"\x03" | b"\x1b[27;5;99~" => return Some(InterruptKey::CtrlC),
-        _ => {}
-    }
-    let body = bytes
-        .strip_prefix(b"\x1b[")
-        .and_then(|b| b.strip_suffix(b"u"))
-        .and_then(|b| std::str::from_utf8(b).ok())?;
-    let mut fields = body.split(';');
-    let code = fields
-        .next()
-        .and_then(|f| f.split(':').next())
-        .and_then(|c| c.parse::<u32>().ok())?;
-    let mut modifiers = fields.next().unwrap_or("1").split(':');
-    let mods = modifiers
-        .next()
-        .and_then(|m| m.parse::<u32>().ok())
-        .unwrap_or(1);
-    let event = modifiers.next().map_or(Some(1), |e| e.parse::<u32>().ok());
-    if event != Some(1) {
-        return None;
-    }
-    // Caps Lock and Num Lock ride along in the mask without changing the key.
-    const LOCKS: u32 = 64 | 128;
-    let mods = mods.saturating_sub(1) & !LOCKS;
-    match (code, mods) {
-        (27, 0) => Some(InterruptKey::Escape),
-        (99, 4) => Some(InterruptKey::CtrlC),
-        _ => None,
-    }
 }
 
 fn notify(st: &mut PaneState, msg: DaemonMsg) {
@@ -1148,7 +1066,6 @@ struct ForegroundProbes {
     /// Foreground process group. A change means the probes below would now answer differently.
     group: Box<dyn Fn() -> Option<i32> + Send>,
     remote: Box<dyn Fn() -> Option<RemoteContext> + Send>,
-    agent: Box<dyn Fn() -> Option<Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>> + Send>,
     cwd: Box<dyn Fn() -> Option<PathBuf> + Send>,
 }
 
@@ -1848,10 +1765,6 @@ impl DaemonPane {
             cwd: spawn.initial_cwd,
             shell: ShellState::default(),
             remote: spawn.remote.clone(),
-            agent: None,
-            agent_session: None,
-            agent_argv: None,
-            agent_clock: AgentClock::default(),
             alive: true,
         };
         if let Some(subscriber) = subscriber {
@@ -1959,7 +1872,6 @@ impl DaemonPane {
         let fg_master = master.clone();
         let group_master = master.clone();
         let remote_master = master.clone();
-        let agent_master = master.clone();
         let cwd_master = master.clone();
         let reader = Self::spawn_reader(
             state,
@@ -1971,7 +1883,6 @@ impl DaemonPane {
             ForegroundProbes {
                 group: Box::new(move || pty_foreground_pgid(&group_master)),
                 remote: Box::new(move || foreground_remote_context(&remote_master)),
-                agent: Box::new(move || foreground_agent(&agent_master)),
                 cwd: Box::new(move || foreground_cwd(&cwd_master, shell_pid)),
             },
             death,
@@ -1998,7 +1909,6 @@ impl DaemonPane {
         let ForegroundProbes {
             group: foreground_group,
             remote: foreground_remote,
-            agent: foreground_agent_fn,
             cwd: foreground_cwd_fn,
         } = probes;
         std::thread::Builder::new()
@@ -2127,7 +2037,6 @@ impl DaemonPane {
                             } else {
                                 None
                             };
-                            let agent = poll_now.then(&foreground_agent_fn).flatten();
                             let probed_cwd = poll_now.then(&foreground_cwd_fn).flatten();
 
                             let tr1 = trace.then(std::time::Instant::now);
@@ -2146,9 +2055,6 @@ impl DaemonPane {
                                 .remote
                                 .as_ref()
                                 .is_some_and(|remote| remote.kind != RemoteKind::Ssh);
-                            if let Some(agent) = agent {
-                                apply_agent(&mut st, agent);
-                            }
                             apply_probed_cwd(&mut st, probed_cwd);
                             if let Some(tr1) = tr1 {
                                 tr_disp_t += tr1.elapsed();
@@ -2175,10 +2081,6 @@ impl DaemonPane {
     pub fn write_input(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
-        }
-        let agent = self.state.lock().unwrap().agent;
-        if interrupts(agent, bytes) {
-            arm_interrupt(&self.state);
         }
         self.writer.write(bytes);
     }
@@ -2357,23 +2259,6 @@ fn pty_size(size: WinSize) -> PtySize {
     }
 }
 
-#[cfg(test)]
-fn agent_state_snapshot(st: &PaneState) -> Option<PaneAgentState> {
-    st.agent_session.clone().map(|state| PaneAgentState {
-        pane_id: st.id,
-        agent: st.agent,
-        state,
-    })
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PaneAgentState {
-    pane_id: u64,
-    agent: Option<crate::core::cli_agent::CLIAgent>,
-    state: crate::core::cli_agent::AgentSessionState,
-}
-
 fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
     if let Some(cwd) = signals.cwd
         && st.cwd.as_ref() != Some(&cwd)
@@ -2382,13 +2267,6 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
         st.cwd = Some(cwd);
     }
     for shell in signals.shell {
-        #[cfg(windows)]
-        if shell_mark_capture_changed(&st.shell, &shell) {
-            apply_agent(
-                st,
-                agent_from_shell_mark(&shell, &crate::core::config::agent_detection_aliases()),
-            );
-        }
         st.shell = shell.clone();
         notify(
             st,
@@ -2398,145 +2276,6 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
             },
         );
     }
-    apply_agent_signals(st, signals.agent_events, signals.notification);
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn shell_mark_capture_changed(prev: &ShellState, next: &ShellState) -> bool {
-    prev.command != next.command
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn agent_from_shell_mark(
-    shell: &ShellState,
-    custom: &std::collections::HashMap<String, String>,
-) -> Option<(crate::core::cli_agent::CLIAgent, Vec<String>)> {
-    let cmd = shell.command.as_deref()?;
-    let agent = crate::core::cli_agent::CLIAgent::detect_from_command_with(cmd, custom)?;
-    Some((agent, crate::core::cli_agent::command_argv(cmd)))
-}
-
-/// Start waiting out an interrupt key on a pane whose agent is mid-turn.
-///
-/// The key only *may* have stopped the turn — it also dismisses menus and
-/// clears half-typed input — so nothing changes until [`INTERRUPT_SETTLE`]
-/// passes with no hook event. A guess that still turns out wrong is undone by
-/// the agent's next finished tool ([`AgentSessionState::apply_event`]).
-///
-/// [`AgentSessionState::apply_event`]: crate::core::cli_agent::AgentSessionState::apply_event
-fn arm_interrupt(state: &Arc<Mutex<PaneState>>) {
-    let generation = {
-        let mut st = state.lock().unwrap();
-        let armable = st
-            .agent_session
-            .as_ref()
-            .is_some_and(|s| s.rich && s.mid_turn());
-        if !armable || st.agent_clock.interrupt_pending {
-            return;
-        }
-        st.agent_clock.interrupt_pending = true;
-        st.agent_clock.generation
-    };
-    let waiter = state.clone();
-    let spawned = std::thread::Builder::new()
-        .name("tty7-agent-interrupt".into())
-        .spawn(move || {
-            std::thread::sleep(INTERRUPT_SETTLE);
-            let mut st = waiter.lock().unwrap();
-            settle_interrupt(&mut st, generation);
-        });
-    if spawned.is_err() {
-        state.lock().unwrap().agent_clock.interrupt_pending = false;
-    }
-}
-
-fn settle_interrupt(st: &mut PaneState, armed_at: u64) {
-    st.agent_clock.interrupt_pending = false;
-    if st.agent_clock.generation != armed_at || !st.alive {
-        return;
-    }
-    let Some(sess) = st.agent_session.as_mut().filter(|s| s.mid_turn()) else {
-        return;
-    };
-    let before = sess.status;
-    sess.assume_interrupted();
-    sess.note_transition(Some(before), unix_ms());
-    notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
-}
-
-fn apply_agent_signals(
-    st: &mut PaneState,
-    events: Vec<crate::core::cli_agent::AgentEvent>,
-    notification: Option<String>,
-) {
-    use crate::core::cli_agent::{AgentSessionState, AgentStatus};
-
-    if events.is_empty() && notification.is_none() {
-        return;
-    }
-    let before = st.agent_session.clone();
-    let now_ms = unix_ms();
-
-    for event in &events {
-        // A hook names the agent that emitted it. Once this pane has a
-        // foreground agent, a different one's session id must not land here:
-        // omp forking with a Claude UUID is "session not found".
-        if let (Some(current), Some(from)) = (st.agent, event.agent)
-            && current != from
-        {
-            continue;
-        }
-        if st.agent.is_none() && event.agent.is_some() {
-            st.agent = event.agent;
-            notify(st, DaemonMsg::Agent(st.agent));
-        }
-        st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
-        // Stamped per event: a status that moves and comes back within one
-        // batch (Done, a new prompt, Done again) began a fresh spell.
-        let sess = st
-            .agent_session
-            .get_or_insert_with(AgentSessionState::default);
-        let was = sess.status;
-        sess.apply_event(event);
-        sess.note_transition(Some(was), now_ms);
-    }
-
-    if let Some(body) = notification
-        && st.agent.is_some()
-        && !st.agent_session.as_ref().is_some_and(|s| s.rich)
-    {
-        let sess = st
-            .agent_session
-            .get_or_insert_with(AgentSessionState::default);
-        sess.status = AgentStatus::Waiting;
-        sess.message = Some(body);
-    }
-
-    if let (Some(sess), Some(argv)) = (&mut st.agent_session, &st.agent_argv)
-        && sess.launch_argv.is_none()
-    {
-        sess.launch_argv = Some(argv.clone());
-    }
-
-    // The notification-only path, and a session this batch created.
-    if let Some(sess) = st.agent_session.as_mut() {
-        sess.note_transition(before.as_ref().map(|b| b.status), now_ms);
-    }
-
-    if st.agent_session != before {
-        notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
-    }
-}
-
-/// Wall-clock milliseconds, for the [`AgentSessionState::since_ms`] stamp a
-/// client reads back as an age. Not an `Instant`: the stamp crosses the
-/// socket and survives a handoff to the next daemon.
-///
-/// [`AgentSessionState::since_ms`]: crate::core::cli_agent::AgentSessionState::since_ms
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn apply_probed_cwd(st: &mut PaneState, probed: Option<PathBuf>) {
@@ -2587,50 +2326,6 @@ fn apply_remote_context(st: &mut PaneState, remote: Option<RemoteContext>) {
     st.cwd = None;
     notify(st, DaemonMsg::RemoteContext(remote.clone()));
     st.remote = remote;
-}
-
-fn apply_agent(
-    st: &mut PaneState,
-    detected: Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>,
-) {
-    let (agent, argv) = match detected {
-        Some((agent, argv)) => (Some(agent), Some(argv)),
-        None => (None, None),
-    };
-    if st.agent == agent {
-        stamp_launch_argv(st, argv);
-        return;
-    }
-    // The session belongs to whoever was in the foreground. Switching from
-    // Claude to omp (or back to the shell) must not keep the previous id.
-    if st.agent_session.is_some() {
-        st.agent_session = None;
-        st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
-        notify(st, DaemonMsg::AgentStatus(None));
-    }
-    if agent.is_none() {
-        st.agent_argv = None;
-    }
-    notify(st, DaemonMsg::Agent(agent));
-    st.agent = agent;
-    stamp_launch_argv(st, argv);
-}
-
-fn stamp_launch_argv(st: &mut PaneState, argv: Option<Vec<String>>) {
-    let Some(argv) = argv else { return };
-    if argv.is_empty() {
-        return;
-    }
-    if st.agent_argv.as_ref() == Some(&argv) {
-        return;
-    }
-    st.agent_argv = Some(argv.clone());
-    if let Some(sess) = &mut st.agent_session
-        && sess.launch_argv.as_ref() != Some(&argv)
-    {
-        sess.launch_argv = Some(argv);
-        notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
-    }
 }
 
 fn foreground_command_running(
@@ -2926,32 +2621,6 @@ fn foreground_remote_context(
     None
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn foreground_agent(
-    master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
-) -> Option<Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>> {
-    let detect = || {
-        let pid = master
-            .lock()
-            .ok()
-            .and_then(|m| m.as_ref().and_then(|m| m.process_group_leader()))?;
-        let argv = foreground_argv(pid)?;
-        let agent = crate::core::cli_agent::CLIAgent::detect_from_argv_with(
-            &argv,
-            &crate::core::config::agent_detection_aliases(),
-        )?;
-        Some((agent, argv))
-    };
-    Some(detect())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn foreground_agent(
-    _master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
-) -> Option<Option<(crate::core::cli_agent::CLIAgent, Vec<String>)>> {
-    None
-}
-
 #[derive(Default, Clone, PartialEq, Eq)]
 struct ShellState {
     active: bool,
@@ -2963,8 +2632,6 @@ struct ShellState {
 struct SniffSignals {
     cwd: Option<PathBuf>,
     shell: Vec<ShellState>,
-    agent_events: Vec<crate::core::cli_agent::AgentEvent>,
-    notification: Option<String>,
     /// This chunk carried an OSC 133 `B`, `C`, or `D`.
     boundary: bool,
     /// OSC 133 `C`: a command just started. The new process group often
@@ -2975,15 +2642,13 @@ struct SniffSignals {
 struct OscSniffer {
     tok: OscTokenizer,
     shell: ShellState,
-    notes: crate::core::osc::Notifications,
 }
 
 impl OscSniffer {
     fn new() -> Self {
         Self {
-            tok: OscTokenizer::new(&[b"7", b"133", b"9", b"99", b"777"]),
+            tok: OscTokenizer::new(&[b"7", b"133"]),
             shell: ShellState::default(),
-            notes: crate::core::osc::Notifications::default(),
         }
     }
 
@@ -2994,7 +2659,6 @@ impl OscSniffer {
     fn feed(&mut self, bytes: &[u8]) -> SniffSignals {
         let mut signals = SniffSignals::default();
         let shell = &mut self.shell;
-        let notes = &mut self.notes;
         self.tok.feed(bytes, |payload| {
             if let Some(path) = parse_osc7(payload) {
                 signals.cwd = Some(path);
@@ -3015,12 +2679,6 @@ impl OscSniffer {
                         _ => signals.shell.push(shell.clone()),
                     }
                 }
-            } else if let Some(event) = crate::core::cli_agent::parse_agent_event(payload) {
-                signals.agent_events.push(event);
-            } else if let Some((title, body)) = notes.parse(payload)
-                && title.as_deref() != Some(crate::core::cli_agent::AGENT_EVENT_SENTINEL)
-            {
-                signals.notification = Some(body);
             }
         });
         signals
@@ -3278,47 +2936,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn live_pty_child_argv_detects_the_agent() {
-        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-
-        let pty = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("openpty");
-        let mut cmd = CommandBuilder::new("bash");
-        cmd.args(["-c", "exec -a codex cat"]);
-        let mut child = pty.slave.spawn_command(cmd).expect("spawn child");
-        let master = Mutex::new(Some(pty.master));
-
-        let mut detected = None;
-        for _ in 0..200 {
-            if let Some(agent) = foreground_agent(&master).flatten() {
-                detected = Some(agent);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-
-        let (agent, argv) = detected.expect("agent detected from live PTY child");
-        assert_eq!(
-            agent,
-            crate::core::cli_agent::CLIAgent::Codex,
-            "a live PTY child with argv[0]=codex must be detected as Codex"
-        );
-        assert_eq!(
-            argv.first().map(String::as_str),
-            Some("codex"),
-            "the observed argv rides along with the detection"
-        );
-    }
-
     #[test]
     fn choose_shell_prefers_override_then_config_then_default() {
         let over = ShellSpec {
@@ -3704,31 +3321,22 @@ mod tests {
     }
 
     #[test]
-    fn sniff_osc133_command_capture_drives_agent_detection() {
-        let custom = std::collections::HashMap::new();
+    fn sniff_osc133_command_capture_keeps_the_escaped_line() {
         let mut s = OscSniffer::new();
 
         let c = s.feed(b"\x1b]133;C;claude%20--help\x07");
         let shell = c.shell.last().unwrap();
         assert!(!shell.at_prompt);
         assert_eq!(shell.command.as_deref(), Some("claude --help"));
-        assert_eq!(
-            agent_from_shell_mark(shell, &custom),
-            Some((
-                crate::core::cli_agent::CLIAgent::Claude,
-                vec!["claude".to_string(), "--help".to_string()],
-            ))
-        );
 
         let d = s.feed(b"\x1b]133;D;0\x07");
-        let shell = d.shell.last().unwrap();
-        assert_eq!(shell.command, None);
-        assert_eq!(agent_from_shell_mark(shell, &custom), None);
+        assert_eq!(d.shell.last().unwrap().command, None);
 
         let c = s.feed(b"\x1b]133;C;git%20status\x07");
-        let shell = c.shell.last().unwrap();
-        assert_eq!(shell.command.as_deref(), Some("git status"));
-        assert_eq!(agent_from_shell_mark(shell, &custom), None);
+        assert_eq!(
+            c.shell.last().unwrap().command.as_deref(),
+            Some("git status")
+        );
 
         let c = s.feed(b"\x1b]133;C\x07");
         assert_eq!(c.shell.last().unwrap().command, None);
@@ -3747,76 +3355,6 @@ mod tests {
 
         let c = s.feed(b"\x1b]133;C;%20%20\x07");
         assert_eq!(c.shell.last().unwrap().command, None);
-    }
-
-    #[test]
-    fn shell_mark_agent_detection_keeps_launch_argv_for_resume() {
-        let custom = std::collections::HashMap::new();
-        let mut s = OscSniffer::new();
-
-        let c = s.feed(b"\x1b]133;C;claude%20--dangerously-skip-permissions\x07");
-        let (agent, argv) = agent_from_shell_mark(c.shell.last().unwrap(), &custom).unwrap();
-        assert_eq!(agent, crate::core::cli_agent::CLIAgent::Claude);
-        assert_eq!(
-            agent.resume_command("abc-123", Some(&argv)).as_deref(),
-            Some("claude --dangerously-skip-permissions --resume abc-123")
-        );
-
-        // Case must survive capture: a lowercased path or model name would
-        // replay the wrong flags.
-        let c = s.feed(b"\x1b]133;C;claude%20--model%20Opus\x07");
-        let (agent, argv) = agent_from_shell_mark(c.shell.last().unwrap(), &custom).unwrap();
-        assert_eq!(argv, ["claude", "--model", "Opus"]);
-        assert_eq!(
-            agent.resume_command("abc", Some(&argv)).as_deref(),
-            Some("claude --model Opus --resume abc")
-        );
-
-        // PowerShell call-operator launches keep working end to end.
-        let c = s.feed(b"\x1b]133;C;%26%20%22C%3A%5Ctools%5Cclaude.exe%22%20--continue\x07");
-        let (agent, argv) = agent_from_shell_mark(c.shell.last().unwrap(), &custom).unwrap();
-        assert_eq!(agent, crate::core::cli_agent::CLIAgent::Claude);
-        assert_eq!(argv, [r"C:\tools\claude.exe", "--continue"]);
-        assert_eq!(
-            agent.resume_command("abc", Some(&argv)).as_deref(),
-            Some("claude --resume abc"),
-            "stale session flags are dropped, not replayed"
-        );
-    }
-
-    #[test]
-    fn sniff_osc133_stray_marks_do_not_reapply_mark_detection() {
-        let mut s = OscSniffer::new();
-
-        let mut prev = ShellState::default();
-        let c = s.feed(b"\x1b]133;C;.%5Cdev.ps1\x07").shell.pop().unwrap();
-        assert!(shell_mark_capture_changed(&prev, &c));
-        assert_eq!(
-            agent_from_shell_mark(&c, &std::collections::HashMap::new()),
-            None
-        );
-        prev = c;
-
-        let ab = s.feed(b"\x1b]133;A\x1b]133;B\x07").shell.pop().unwrap();
-        assert!(!shell_mark_capture_changed(&prev, &ab));
-        prev = ab;
-
-        let d = s.feed(b"\x1b]133;D;0\x07").shell.pop().unwrap();
-        assert!(shell_mark_capture_changed(&prev, &d));
-    }
-
-    #[test]
-    fn sniff_osc133_edit_mode_does_not_emit_prompt_state() {
-        let mut s = OscSniffer::new();
-        let sig = s.feed(b"\x1b]133;V;1\x07");
-        assert!(
-            sig.shell.is_empty(),
-            "edit-mode metadata must not bump prompt state or prompt sequence"
-        );
-
-        let b = s.feed(b"\x1b]133;B\x07");
-        assert!(b.shell.last().unwrap().active);
-        assert!(b.shell.last().unwrap().at_prompt);
     }
 
     #[test]
@@ -4139,10 +3677,6 @@ mod tests {
             cwd: None,
             shell: ShellState::default(),
             remote: None,
-            agent: None,
-            agent_session: None,
-            agent_argv: None,
-            agent_clock: AgentClock::default(),
             alive,
         }
     }
@@ -4183,338 +3717,6 @@ mod tests {
         st.subscriber = Some(tx);
     }
 
-    #[test]
-    fn interrupt_keys_are_recognised_in_every_encoding() {
-        for key in [
-            &b"\x1b"[..],
-            b"\x03",
-            b"\x1b[27u",
-            b"\x1b[27;1u",
-            b"\x1b[27;1:1u",
-            b"\x1b[27;65u",
-            b"\x1b[99;5u",
-            b"\x1b[99;5:1u",
-            b"\x1b[99:67;5u",
-            b"\x1b[27;5;99~",
-        ] {
-            assert!(is_interrupt_key(key), "{key:?}");
-        }
-        for key in [
-            &b"\x1b[A"[..],
-            b"\x1b\x1b",
-            b"\x1b[27;1:3u",
-            b"\x1b[27;3u",
-            b"\x1b[99u",
-            b"\x1b[99;6u",
-            b"abc\x03",
-            b"\x1b[13u",
-            b"q",
-        ] {
-            assert!(!is_interrupt_key(key), "{key:?}");
-        }
-    }
-
-    /// Grok Build's Esc does not stop its turn; its Ctrl+C does.
-    #[test]
-    fn grok_builds_turn_is_stopped_by_ctrl_c_alone() {
-        use crate::core::cli_agent::CLIAgent;
-        let grok = Some(CLIAgent::Grok);
-        assert!(!interrupts(grok, b"\x1b"));
-        assert!(!interrupts(grok, b"\x1b[27;1:1u"));
-        assert!(interrupts(grok, b"\x03"));
-        assert!(interrupts(grok, b"\x1b[99;5u"));
-        assert!(interrupts(Some(CLIAgent::Pi), b"\x1b"));
-        assert!(interrupts(None, b"\x1b"));
-    }
-
-    fn working_session() -> crate::core::cli_agent::AgentSessionState {
-        crate::core::cli_agent::AgentSessionState {
-            status: crate::core::cli_agent::AgentStatus::Working,
-            rich: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn an_interrupt_settles_only_if_nothing_spoke_after_it() {
-        use crate::core::cli_agent::AgentStatus;
-
-        let mut st = test_state(true);
-        st.agent_session = Some(working_session());
-        st.agent_clock.interrupt_pending = true;
-        let armed = st.agent_clock.generation;
-        settle_interrupt(&mut st, armed);
-        let sess = st.agent_session.as_ref().unwrap();
-        assert_eq!(sess.status, AgentStatus::Done);
-        assert!(sess.inferred);
-        assert!(!st.agent_clock.interrupt_pending);
-
-        let mut st = test_state(true);
-        st.agent_session = Some(working_session());
-        let armed = st.agent_clock.generation;
-        st.agent_clock.generation += 1;
-        settle_interrupt(&mut st, armed);
-        assert_eq!(
-            st.agent_session.as_ref().unwrap().status,
-            AgentStatus::Working,
-            "a hook event after the key has the last word"
-        );
-
-        let mut st = test_state(false);
-        st.agent_session = Some(working_session());
-        let armed = st.agent_clock.generation;
-        settle_interrupt(&mut st, armed);
-        assert_eq!(
-            st.agent_session.as_ref().unwrap().status,
-            AgentStatus::Working,
-            "a dead pane is left to its exit report"
-        );
-    }
-
-    #[test]
-    fn an_interrupt_arms_once_and_only_mid_turn() {
-        let state = Arc::new(Mutex::new(test_state(true)));
-        arm_interrupt(&state);
-        assert!(
-            !state.lock().unwrap().agent_clock.interrupt_pending,
-            "no agent"
-        );
-
-        state.lock().unwrap().agent_session = Some(crate::core::cli_agent::AgentSessionState {
-            rich: false,
-            ..working_session()
-        });
-        arm_interrupt(&state);
-        assert!(
-            !state.lock().unwrap().agent_clock.interrupt_pending,
-            "a status without hooks behind it has no Stop to miss"
-        );
-
-        state.lock().unwrap().agent_session = Some(working_session());
-        arm_interrupt(&state);
-        assert!(state.lock().unwrap().agent_clock.interrupt_pending);
-    }
-
-    #[test]
-    fn hook_events_restart_the_agent_clock() {
-        use crate::core::cli_agent::{AgentEvent, AgentEventKind};
-
-        let mut st = test_state(true);
-        let before = st.agent_clock.generation;
-        apply_agent_signals(
-            &mut st,
-            vec![AgentEvent {
-                agent: None,
-                kind: AgentEventKind::PromptSubmit,
-                session_id: None,
-                message: None,
-                cwd: None,
-                source: None,
-                readout: Default::default(),
-            }],
-            None,
-        );
-        assert_ne!(st.agent_clock.generation, before);
-    }
-
-    #[test]
-    fn a_status_that_leaves_and_returns_in_one_batch_is_restamped() {
-        use crate::core::cli_agent::{AgentEvent, AgentEventKind, AgentSessionState, AgentStatus};
-
-        let event = |kind| AgentEvent {
-            agent: None,
-            kind,
-            session_id: None,
-            message: None,
-            cwd: None,
-            source: None,
-            readout: Default::default(),
-        };
-        let mut st = test_state(true);
-        st.agent_session = Some(AgentSessionState {
-            status: AgentStatus::Done,
-            since_ms: Some(1),
-            ..Default::default()
-        });
-        apply_agent_signals(
-            &mut st,
-            vec![
-                event(AgentEventKind::PromptSubmit),
-                event(AgentEventKind::Stop),
-            ],
-            None,
-        );
-        let sess = st.agent_session.as_ref().unwrap();
-        assert_eq!(sess.status, AgentStatus::Done);
-        assert!(
-            sess.since_ms.is_some_and(|ms| ms > 1),
-            "a new turn finished, so its Done is not the old one"
-        );
-    }
-
-    #[test]
-    fn sentinel_events_drive_agent_session_state() {
-        use crate::core::cli_agent::{AgentStatus, CLIAgent};
-
-        let mut st = test_state(true);
-        let (tx, rx) = output_pipe();
-        st.subscriber = Some(tx);
-
-        let mut sniffer = OscSniffer::new();
-        let stream = concat!(
-            "\x1b]777;notify;tty7://cli-agent;",
-            r#"{"v":1,"agent":"claude","event":"session-start","session_id":"sid-9"}"#,
-            "\x07",
-            "\x1b]777;notify;tty7://cli-agent;",
-            r#"{"v":1,"agent":"claude","event":"prompt-submit"}"#,
-            "\x07",
-        );
-        apply_signals(&mut st, sniffer.feed(stream.as_bytes()));
-
-        assert_eq!(st.agent, Some(CLIAgent::Claude));
-        let sess = st.agent_session.clone().expect("session state exists");
-        assert_eq!(sess.status, AgentStatus::Working);
-        assert_eq!(sess.session_id.as_deref(), Some("sid-9"));
-        assert!(sess.rich);
-
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DaemonMsg::Agent(Some(CLIAgent::Claude)))
-        ));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DaemonMsg::AgentStatus(Some(s))) if s.status == AgentStatus::Working
-        ));
-
-        let waiting = concat!(
-            "\x1b]777;notify;tty7://cli-agent;",
-            r#"{"event":"notification","message":"Claude needs your permission to use Bash"}"#,
-            "\x07",
-        );
-        apply_signals(&mut st, sniffer.feed(waiting.as_bytes()));
-        assert_eq!(
-            st.agent_session.as_ref().unwrap().status,
-            AgentStatus::Waiting
-        );
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DaemonMsg::AgentStatus(Some(s))) if s.message.as_deref().unwrap().contains("permission")
-        ));
-
-        apply_agent(&mut st, None);
-        assert!(st.agent_session.is_none());
-        assert!(matches!(rx.try_recv(), Ok(DaemonMsg::AgentStatus(None))));
-        assert!(matches!(rx.try_recv(), Ok(DaemonMsg::Agent(None))));
-    }
-
-    #[test]
-    fn a_foreign_agent_hook_does_not_replace_the_foreground_session() {
-        use crate::core::cli_agent::CLIAgent;
-
-        let mut st = test_state(true);
-        let mut sniffer = OscSniffer::new();
-        let omp = concat!(
-            "\x1b]777;notify;tty7://cli-agent;",
-            r#"{"v":1,"agent":"omp","event":"session-start","session_id":"01a0d21f-2f79-72e0-bb16-d6d908aaa6e0"}"#,
-            "\x07",
-        );
-        apply_signals(&mut st, sniffer.feed(omp.as_bytes()));
-        assert_eq!(st.agent, Some(CLIAgent::OhMyPi));
-
-        let claude = concat!(
-            "\x1b]777;notify;tty7://cli-agent;",
-            r#"{"v":1,"agent":"claude","event":"session-start","session_id":"e18a20ff-4c8c-4b94-867b-dd4b79032a6c"}"#,
-            "\x07",
-        );
-        apply_signals(&mut st, sniffer.feed(claude.as_bytes()));
-        assert_eq!(
-            st.agent_session.as_ref().unwrap().session_id.as_deref(),
-            Some("01a0d21f-2f79-72e0-bb16-d6d908aaa6e0"),
-            "a Claude hook on an omp pane must not steal the session id"
-        );
-
-        apply_agent(&mut st, Some((CLIAgent::Claude, vec!["claude".into()])));
-        assert!(
-            st.agent_session.is_none(),
-            "switching the foreground agent drops the previous session"
-        );
-    }
-
-    #[test]
-    fn a_kitty_notification_marks_a_hookless_agent_waiting() {
-        use crate::core::cli_agent::{AgentStatus, CLIAgent};
-
-        let mut st = test_state(true);
-        st.agent = Some(CLIAgent::Claude);
-        let mut sniffer = OscSniffer::new();
-        apply_signals(
-            &mut st,
-            sniffer.feed(
-                b"\x1b]99;i=7:d=0:p=title;Claude Code\x07\x1b]99;i=7:p=body;Claude needs your permission\x07\x1b]99;i=7:d=1:a=focus;\x07",
-            ),
-        );
-        let sess = st.agent_session.clone().unwrap();
-        assert_eq!(sess.status, AgentStatus::Waiting);
-        assert_eq!(
-            sess.message.as_deref(),
-            Some("Claude needs your permission")
-        );
-    }
-
-    #[test]
-    fn opaque_notifications_only_fall_back_when_no_rich_state() {
-        use crate::core::cli_agent::{AgentSessionState, AgentStatus, CLIAgent};
-
-        let mut st = test_state(true);
-        let mut sniffer = OscSniffer::new();
-        apply_signals(&mut st, sniffer.feed(b"\x1b]9;Build finished\x07"));
-        assert!(st.agent_session.is_none());
-
-        st.agent = Some(CLIAgent::Codex);
-        apply_signals(
-            &mut st,
-            sniffer.feed(b"\x1b]9;Codex wants to run tests\x07"),
-        );
-        let sess = st.agent_session.clone().unwrap();
-        assert_eq!(sess.status, AgentStatus::Waiting);
-        assert!(!sess.rich);
-
-        st.agent_session = Some(AgentSessionState {
-            status: AgentStatus::Working,
-            message: None,
-            session_id: Some("sid".into()),
-            launch_argv: None,
-            rich: true,
-            cwd: None,
-            activity: 0,
-            turns: 0,
-            inferred: false,
-            readout: Default::default(),
-            since_ms: None,
-        });
-        apply_signals(&mut st, sniffer.feed(b"\x1b]9;noise\x07"));
-        assert_eq!(
-            st.agent_session.as_ref().unwrap().status,
-            AgentStatus::Working
-        );
-    }
-
-    #[test]
-    fn probed_cwd_corrects_a_pane_whose_shell_never_reports_osc7() {
-        let mut st = test_state(true);
-        st.cwd = Some(PathBuf::from("/Users/alice"));
-        let (tx, rx) = output_pipe();
-        st.subscriber = Some(tx);
-
-        apply_probed_cwd(&mut st, Some(PathBuf::from("/Users/alice/dev/tty7")));
-
-        assert_eq!(st.cwd.as_deref(), Some(Path::new("/Users/alice/dev/tty7")));
-        assert!(
-            matches!(rx.try_recv(), Ok(DaemonMsg::Cwd(p)) if p.as_path() == Path::new("/Users/alice/dev/tty7"))
-        );
-    }
-
-    #[cfg(unix)]
     #[test]
     fn probed_cwd_keeps_the_shells_spelling_for_a_symlinked_path() {
         let tmp = std::env::temp_dir().join(format!("tty7-cwd-{}", std::process::id()));
@@ -4671,7 +3873,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -4736,7 +3937,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -4760,33 +3960,6 @@ mod tests {
             *sink.lock().unwrap(),
             crate::core::clipboard::response(Some("req-1"), "EPERM")
         );
-    }
-
-    #[test]
-    fn agent_state_snapshot_reports_only_panes_with_a_session() {
-        use crate::core::cli_agent::{AgentSessionState, AgentStatus, CLIAgent};
-
-        let mut st = test_state(true);
-        st.id = 42;
-        assert_eq!(agent_state_snapshot(&st), None);
-
-        st.agent = Some(CLIAgent::Claude);
-        assert_eq!(
-            agent_state_snapshot(&st),
-            None,
-            "a detected agent without session state is not yet a fact worth listing"
-        );
-
-        st.agent_session = Some(AgentSessionState {
-            status: AgentStatus::Waiting,
-            session_id: Some("sess-1".into()),
-            ..Default::default()
-        });
-        let snap = agent_state_snapshot(&st).expect("a session state is the fact");
-        assert_eq!(snap.pane_id, 42);
-        assert_eq!(snap.agent, Some(CLIAgent::Claude));
-        assert_eq!(snap.state.status, AgentStatus::Waiting);
-        assert_eq!(snap.state.session_id.as_deref(), Some("sess-1"));
     }
 
     /// The foreground probe only ever runs on output, and the prompt a shell
@@ -4845,7 +4018,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote,
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -4893,7 +4065,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(move || {
@@ -4997,7 +4168,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -5095,7 +4265,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             death.clone(),
@@ -5133,7 +4302,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             death.clone(),
@@ -5203,7 +4371,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -5252,7 +4419,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -5299,7 +4465,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -5370,7 +4535,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| Some(PathBuf::from("/Users/alice/dev/tty7"))),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -5402,7 +4566,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(move || dead_tx.send(()).unwrap())),
@@ -5429,7 +4592,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(move || {
@@ -5929,11 +5091,11 @@ mod tests {
         assert_eq!(st.cwd, Some(PathBuf::from("/tmp/x")));
     }
 
-    /// A quick launch types the agent's command the moment the shell is up, so
-    /// the agent's whole first screen can land inside the poll interval of the
-    /// prompt it was typed at — and then it waits for a key, printing nothing
-    /// more. Probing only on the interval, the pane never found out an agent
-    /// was running. A change of foreground process group now probes at once.
+    /// A program can take the foreground and print its whole first screen
+    /// inside the poll interval of the prompt it was typed at — and then wait
+    /// for a key, printing nothing more. Probing only on the interval, the
+    /// pane never found out the program was running. A change of foreground
+    /// process group now probes at once.
     #[test]
     fn a_new_foreground_group_is_probed_inside_the_poll_interval() {
         struct Chunks(std::collections::VecDeque<Vec<u8>>);
@@ -5962,7 +5124,7 @@ mod tests {
                 // Plain output, no prompt marks: only the interval or the
                 // group can trigger a probe.
                 Box::new(Chunks(
-                    [b"$ ".to_vec(), b"agent screen".to_vec()]
+                    [b"$ ".to_vec(), b"program screen".to_vec()]
                         .into_iter()
                         .collect(),
                 )),
@@ -5971,11 +5133,10 @@ mod tests {
                 ForegroundProbes {
                     group: Box::new(move || groups.lock().unwrap().next()),
                     remote: Box::new(|| None),
-                    agent: Box::new(move || {
+                    cwd: Box::new(move || {
                         counted.fetch_add(1, Ordering::SeqCst);
                         None
                     }),
-                    cwd: Box::new(|| None),
                 },
                 Arc::new(DeathReporter::new(|| {})),
             );
@@ -6050,11 +5211,10 @@ mod tests {
                     groups.lock().unwrap().next()
                 }),
                 remote: Box::new(|| None),
-                agent: Box::new(move || {
+                cwd: Box::new(move || {
                     probes_in.fetch_add(1, Ordering::SeqCst);
                     None
                 }),
-                cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
         );
@@ -6122,7 +5282,6 @@ mod tests {
                     Some(7)
                 }),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
@@ -6139,7 +5298,7 @@ mod tests {
     /// Prompt, echo, and a child screen, back to back, with no OSC 133 and
     /// no pause long enough to expire the 50 ms timer. Two identical samples
     /// settle the shell. The child's first paint is still a short read, so
-    /// the new group — and the agent probe that follows a group change — is
+    /// the new group — and the cwd probe that follows a group change — is
     /// taken on that chunk, not on the next timer.
     #[test]
     fn a_fast_child_without_shell_integration_is_seen_on_its_first_screen() {
@@ -6190,11 +5349,10 @@ mod tests {
                     group
                 }),
                 remote: Box::new(|| None),
-                agent: Box::new(move || {
+                cwd: Box::new(move || {
                     probes_in.fetch_add(1, Ordering::SeqCst);
                     None
                 }),
-                cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),
         );
@@ -7197,7 +6355,6 @@ mod tests {
             ForegroundProbes {
                 group: Box::new(|| None),
                 remote: Box::new(|| None),
-                agent: Box::new(|| None),
                 cwd: Box::new(|| None),
             },
             Arc::new(DeathReporter::new(|| {})),

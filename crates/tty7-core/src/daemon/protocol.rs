@@ -67,6 +67,4 @@ pub enum DaemonMsg {
         code: Option<i32>,
     },
     RemoteContext(Option<RemoteContext>),
-    Agent(Option<crate::core::cli_agent::CLIAgent>),
-    AgentStatus(Option<crate::core::cli_agent::AgentSessionState>),
 }
