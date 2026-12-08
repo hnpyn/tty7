@@ -111,10 +111,9 @@ if [[ -o interactive ]] && [[ -z "$NTTY7_SHELL_INTEGRATION" ]]; then
   # preexec runs after the user hits Enter, before the command runs: mark the
   # start of command output (C). We track an "active" flag so the very first
   # prompt (no command yet) doesn't emit a bogus D. The C mark carries the
-  # submitted line ($1), truncated (detection only reads the front) and with
-  # the bytes that would break OSC framing or the daemon's percent-decode
-  # escaped (% ESC BEL CR NL) — the coding-agent detection input on Windows,
-  # where ConPTY has no process table to poll (see core::cli_agent).
+  # submitted line ($1), truncated (the close confirmation names only the
+  # front) and with the bytes that would break OSC framing or the
+  # percent-decode escaped (% ESC BEL CR NL).
   __tty7_preexec() {
     __tty7_cmd_active=1
     local cmd=$1
@@ -183,8 +182,8 @@ if status is-interactive; and test -z "$NTTY7_SHELL_INTEGRATION"
   end
 
   # The C mark carries the submitted line, truncated and with the bytes that
-  # would break OSC framing or the daemon's percent-decode escaped (% ESC BEL
-  # CR NL) — the Windows agent-detection input (see core::cli_agent). fish
+  # would break OSC framing or the percent-decode escaped (% ESC BEL
+  # CR NL), so the close confirmation can name it. fish
   # command substitution splits output on newlines, so a multi-line command
   # arrives as a list; the final `string join` re-joins it with the escaped
   # newline. `%` must be escaped first (the other escapes introduce `%`).
@@ -344,8 +343,8 @@ if [[ $- == *i* ]] && [[ -z "$NTTY7_SHELL_INTEGRATION" ]]; then
   }
 
   # The C mark carries the submitted line ($1, from bash-preexec), truncated
-  # and escaped the same way as the zsh path — the Windows agent-detection
-  # input (git-bash; see core::cli_agent).
+  # and escaped the same way as the zsh path, so the close confirmation can
+  # name it.
   __tty7_preexec() {
     __tty7_cmd_active=1
     local cmd=${1:0:512}
@@ -625,12 +624,11 @@ if (-not $env:NTTY7_SHELL_INTEGRATION) {
       $line = & $global:__Tty7OrigReadLine
       if (-not [string]::IsNullOrWhiteSpace($line)) {
         $global:__Tty7CmdActive = $true
-        # Carry the submitted line on the C mark (tty7 extension): the daemon
-        # detects coding agents from it on Windows, where ConPTY exposes no
-        # foreground process group to read an argv from. Truncated (detection
-        # only reads the front) and percent-encoded so the payload can't carry
-        # a raw `;`, ESC or BEL into the OSC framing. The cut can split a
-        # surrogate pair, and a lone high surrogate makes EscapeDataString
+        # Carry the submitted line on the C mark (tty7 extension), truncated
+        # and percent-encoded so the payload can't carry a raw `;`, ESC or BEL
+        # into the OSC framing; the close confirmation names the running
+        # command from it. The cut can split a surrogate pair, and a lone high
+        # surrogate makes EscapeDataString
         # throw on .NET Framework (PS 5.1) — inside this wrapper that would
         # swallow the submitted line, so drop it and keep the whole mark
         # best-effort: a plain `C` still flips the prompt state.

@@ -7,9 +7,6 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SearchUseRegex => "正規表現を使用",
         L10nKey::Close => "閉じる",
         L10nKey::CloseBusyCommandBody => "{what} はまだ実行中です。閉じると終了します。",
-        L10nKey::CloseBusyAgentBody => {
-            "{agent} はまだ作業中です。閉じるとこのターンは中断されます。"
-        }
         L10nKey::CloseIdleBody => "中のシェルも終了します。",
         L10nKey::Keep => "保持",
         L10nKey::LinkFileNotUnder => "{path} — {dir} にそのファイルはありません",
@@ -51,9 +48,6 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppMenuCopyLinkPath => "パスをコピー",
         L10nKey::NotifyCommandFinished => "コマンドが {secs} 秒で完了しました",
         L10nKey::NotifyCommandFinishedWithCommand => "{command} — {secs} 秒で完了しました",
-        L10nKey::NotifyAgentFinished => "{secs} 秒で完了しました",
-        L10nKey::NotifyAgentWaiting => "入力を待っています",
-        L10nKey::NotifyTurnFinished => "ターンが完了しました",
         L10nKey::TerminalContextClear => "クリア",
         L10nKey::CmdNewWindow => "新しいウィンドウ",
         L10nKey::CmdCloseWindow => "ウィンドウを閉じる",

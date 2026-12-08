@@ -1,5 +1,4 @@
 pub mod appearance;
-pub mod cli_agent;
 pub mod clipboard;
 pub mod config;
 pub mod crash;

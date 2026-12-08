@@ -645,7 +645,6 @@ pub(crate) fn quit_title(language: &str) -> &'static str {
 fn quit_body(busy: Option<&PaneBusy>) -> String {
     match busy {
         Some(PaneBusy::Command(what)) => t_fmt(L10nKey::CloseBusyCommandBody, &[("what", what)]),
-        Some(PaneBusy::Agent(agent)) => t_fmt(L10nKey::CloseBusyAgentBody, &[("agent", agent)]),
         None => t(L10nKey::CloseIdleBody).to_string(),
     }
 }

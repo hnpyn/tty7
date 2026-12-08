@@ -3,7 +3,7 @@ use gpui::{App, Global, KeyBinding, Keystroke};
 use crate::core::actions::*;
 use crate::core::config::{Config, KeybindingOverride};
 use crate::terminal::view::{
-    AlternatePaste, ClearScrollback, CopyRaw, CopyText, FindInTerminal, FindNext, FindPrevious,
+    AlternatePaste, ClearScrollback, CopyText, FindInTerminal, FindNext, FindPrevious,
     InsertNewline, PasteText,
 };
 use crate::ui::theme::set_menus;
@@ -258,7 +258,6 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ),
         ("InsertNewline", INSERT_NEWLINE_DEFAULT),
         ("CopyText", per_platform("", "ctrl-shift-c")),
-        ("CopyRaw", "cmd-alt-c"),
         ("PasteText", paste_text_default()),
         ("AlternatePaste", alternate_paste_default()),
         (
@@ -627,7 +626,7 @@ fn keystroke_is_valid(s: &str) -> bool {
 fn action_context(action: &str) -> Option<&'static str> {
     match action {
         "FindInTerminal" | "FindNext" | "FindPrevious" | "ClearScrollback" | "InsertNewline"
-        | "CopyText" | "CopyRaw" | "PasteText" => Some("Terminal"),
+        | "CopyText" | "PasteText" => Some("Terminal"),
         "AlternatePaste" => Some("Terminal && !alt_screen"),
         _ => None,
     }
@@ -649,7 +648,6 @@ fn make_binding(action: &str, keystroke: &str) -> Option<KeyBinding> {
         "ClearScrollback" => KeyBinding::new(keystroke, ClearScrollback, context),
         "InsertNewline" => KeyBinding::new(keystroke, InsertNewline, context),
         "CopyText" => KeyBinding::new(keystroke, CopyText, context),
-        "CopyRaw" => KeyBinding::new(keystroke, CopyRaw, context),
         "PasteText" => KeyBinding::new(keystroke, PasteText, context),
         "AlternatePaste" => KeyBinding::new(keystroke, AlternatePaste, context),
         "HideApp" => KeyBinding::new(keystroke, HideApp, context),
