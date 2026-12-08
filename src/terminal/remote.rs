@@ -15,7 +15,6 @@ use crate::terminal::prompt_reflow::{PromptBreak, PromptMark};
 
 use std::collections::VecDeque;
 
-use crate::core::cli_agent::{AgentSessionState, CLIAgent};
 use crate::core::config::CursorStyle as ConfigCursorStyle;
 use crate::core::osc::{Note, NoteBudget, OscTokenizer, TitleEffect, TitleLifetime};
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, RemoteContext, ShellSpec, WinSize};
@@ -94,18 +93,10 @@ struct ShellState {
     at_prompt: bool,
 }
 
-/// The pane's agent status as the client last heard it.
-#[derive(Default)]
-struct AgentSlot {
-    state: Option<AgentSessionState>,
-}
-
 struct ReaderSignals {
     cwd: Arc<Mutex<Option<PathBuf>>>,
     shell: Arc<Mutex<ShellState>>,
     remote: Arc<Mutex<Option<RemoteContext>>>,
-    agent: Arc<Mutex<Option<CLIAgent>>>,
-    agent_session: Arc<Mutex<AgentSlot>>,
     exited: Arc<AtomicBool>,
     child_exited: Arc<AtomicBool>,
     shell_vi_mode: Arc<AtomicBool>,
@@ -365,8 +356,6 @@ pub struct RemoteTerminal {
     /// client: the frame the daemon sends says a command runs, not which one.
     /// The close confirmation has to name what it is about to end.
     running_command: Arc<Mutex<String>>,
-    agent: Arc<Mutex<Option<CLIAgent>>>,
-    agent_session: Arc<Mutex<AgentSlot>>,
     /// Kitty-graphics images placed on this pane's grid (issue #213).
     /// Written by the reader thread from out-of-band `Image`/`PlaceImage`/
     /// `DeleteImage` frames, read by the paint path — only the client holds
@@ -500,8 +489,6 @@ impl RemoteTerminal {
         let cwd: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let shell_state: Arc<Mutex<ShellState>> = Arc::new(Mutex::new(ShellState::default()));
         let remote_context: Arc<Mutex<Option<RemoteContext>>> = Arc::new(Mutex::new(None));
-        let agent: Arc<Mutex<Option<CLIAgent>>> = Arc::new(Mutex::new(None));
-        let agent_session: Arc<Mutex<AgentSlot>> = Arc::new(Mutex::new(AgentSlot::default()));
         let exited_flag = Arc::new(AtomicBool::new(false));
         let child_exited = Arc::new(AtomicBool::new(false));
         let shell_vi_mode = Arc::new(AtomicBool::new(false));
@@ -522,8 +509,6 @@ impl RemoteTerminal {
                 cwd: cwd.clone(),
                 shell: shell_state.clone(),
                 remote: remote_context.clone(),
-                agent: agent.clone(),
-                agent_session: agent_session.clone(),
                 exited: exited_flag.clone(),
                 child_exited: child_exited.clone(),
                 shell_vi_mode: shell_vi_mode.clone(),
@@ -552,8 +537,6 @@ impl RemoteTerminal {
             child_exited,
             shell_vi_mode,
             running_command,
-            agent,
-            agent_session,
             images,
             osc_notes,
             note_budget: Mutex::default(),
@@ -600,8 +583,6 @@ impl RemoteTerminal {
                     cwd,
                     shell,
                     remote,
-                    agent,
-                    agent_session,
                     exited: exited_flag,
                     child_exited,
                     shell_vi_mode,
@@ -858,9 +839,9 @@ impl RemoteTerminal {
                         // Checked per frame, not just per read: a retired
                         // reader may still hold complete frames in `pending`,
                         // and every arm below writes shared state that
-                        // outlives a relink (cwd, prompt, agent — and
-                        // `Exited`, which would close the freshly adopted
-                        // pane via `child_exited`).
+                        // outlives a relink (cwd, prompt, and `Exited`,
+                        // which would close the freshly adopted pane via
+                        // `child_exited`).
                         if quit.load(Ordering::SeqCst) {
                             return;
                         }
@@ -1050,19 +1031,6 @@ impl RemoteTerminal {
                                     *guard = ctx;
                                 }
                             }
-                            DaemonMsg::Agent(a) => {
-                                flush_batch!();
-                                if let Ok(mut guard) = agent.lock() {
-                                    *guard = a;
-                                }
-                            }
-                            DaemonMsg::AgentStatus(state) => {
-                                flush_batch!();
-                                if let Ok(mut guard) = agent_session.lock() {
-                                    guard.state = state;
-                                }
-                                proxy.send_event(AlacEvent::Wakeup);
-                            }
                             DaemonMsg::Exited { .. } => {
                                 flush_batch!();
                                 child_exited.store(true, Ordering::SeqCst);
@@ -1248,10 +1216,6 @@ impl RemoteTerminal {
         self.shell_state.lock().map(|s| s.active).unwrap_or(false)
     }
 
-    pub fn foreground_agent(&self) -> Option<CLIAgent> {
-        self.agent.lock().ok().and_then(|g| *g)
-    }
-
     /// The kitty-graphics image store for this pane. Cheap handle clone — the
     /// store is an `Arc<Mutex<..>>` shared with the reader thread, which places
     /// and deletes images as out-of-band frames arrive from the daemon.
@@ -1281,10 +1245,6 @@ impl RemoteTerminal {
         let (show, dropped) = budget.admit(now, notes.len());
         notes.truncate(show);
         (notes, dropped)
-    }
-
-    pub fn agent_session(&self) -> Option<AgentSessionState> {
-        self.agent_session.lock().ok().and_then(|g| g.state.clone())
     }
 
     pub fn shell_vi_mode(&self) -> bool {
@@ -1397,15 +1357,20 @@ impl OscNotifyScanner {
     }
 }
 
+/// The title of the agent-event sentinel a leftover tty7 hook may still emit.
+/// Its body is JSON for a consumer this terminal no longer has; dropping it
+/// keeps that JSON out of the desktop notifications.
+const RETIRED_AGENT_EVENT_TITLE: &str = "tty7://cli-agent";
+
 fn parse_osc_notification(
     notes: &mut crate::core::osc::Notifications,
     payload: &[u8],
 ) -> Option<Note> {
-    if crate::core::cli_agent::parse_agent_event(payload).is_some() {
+    if payload.starts_with(b"777;notify;tty7://cli-agent;") {
         return None;
     }
     let (title, body) = notes.parse(payload)?;
-    if title.as_deref() == Some(crate::core::cli_agent::AGENT_EVENT_SENTINEL) {
+    if title.as_deref() == Some(RETIRED_AGENT_EVENT_TITLE) {
         return None;
     }
     Some((title, body))
@@ -3299,76 +3264,6 @@ mod tests {
     }
 
     #[test]
-    fn foreground_agent_follows_daemon_agent_reports() {
-        let (term, daemon_side) = RemoteTerminal::from_pipe(
-            TermSize::new(80, 24),
-            crate::terminal::remote::PtySource::local(),
-        );
-
-        assert_eq!(term.foreground_agent(), None, "none before any report");
-
-        let poll = |want: Option<CLIAgent>| {
-            for _ in 0..200 {
-                if term.foreground_agent() == want {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            false
-        };
-
-        daemon_side.send(DaemonMsg::Agent(Some(CLIAgent::Claude)));
-        assert!(poll(Some(CLIAgent::Claude)), "agent report should surface");
-
-        daemon_side.send(DaemonMsg::Agent(None));
-        assert!(poll(None), "agent exit should clear it");
-    }
-
-    #[test]
-    fn agent_session_follows_daemon_status_reports() {
-        use crate::core::cli_agent::{AgentSessionState, AgentStatus};
-
-        let (term, daemon_side) = RemoteTerminal::from_pipe(
-            TermSize::new(80, 24),
-            crate::terminal::remote::PtySource::local(),
-        );
-        assert_eq!(term.agent_session(), None, "none before any report");
-
-        let poll = |want: &dyn Fn(Option<AgentSessionState>) -> bool| {
-            for _ in 0..200 {
-                if want(term.agent_session()) {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            false
-        };
-
-        daemon_side.send(DaemonMsg::AgentStatus(Some(AgentSessionState {
-            status: AgentStatus::Waiting,
-            message: Some("Claude needs your permission".into()),
-            session_id: Some("sid-1".into()),
-            launch_argv: None,
-            rich: true,
-            cwd: None,
-            activity: 0,
-            turns: 0,
-            inferred: false,
-            readout: Default::default(),
-            since_ms: None,
-        })));
-        assert!(
-            poll(&|s| s.is_some_and(|s| s.status == AgentStatus::Waiting
-                && s.session_id.as_deref() == Some("sid-1")
-                && s.rich)),
-            "status report should surface with message + session id"
-        );
-
-        daemon_side.send(DaemonMsg::AgentStatus(None));
-        assert!(poll(&|s| s.is_none()), "a None report clears the session");
-    }
-
-    #[test]
     fn the_spawn_directory_answers_until_the_shell_reports_its_own() {
         crate::core::config::pin_test_config_dir();
         let (term, daemon_side) = RemoteTerminal::from_pipe(
@@ -3646,6 +3541,12 @@ mod osc_tests {
         assert_eq!(parse_osc_notification(n, b"9;"), None);
         assert_eq!(parse_osc_notification(n, b"777;notify;"), None);
         assert_eq!(parse_osc_notification(n, b"8;;https://example.com"), None);
+        // A leftover tty7 agent hook emits JSON for a consumer this terminal
+        // no longer has; it must not surface as a desktop notification.
+        assert_eq!(
+            parse_osc_notification(n, b"777;notify;tty7://cli-agent;{\"event\":\"stop\"}"),
+            None
+        );
     }
 
     #[test]
