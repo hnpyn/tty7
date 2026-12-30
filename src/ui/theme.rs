@@ -33,6 +33,37 @@ pub(crate) fn traffic_light_position() -> Point<Pixels> {
     point(px(TRAFFIC_LIGHT_INSET), px(TRAFFIC_LIGHT_INSET))
 }
 
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn set_traffic_lights_hidden(window: &Window, hidden: bool) {
+    use objc2_app_kit::{NSView, NSWindowButton};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: GPUI lends its NSView for this window's lifetime on the AppKit thread.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(native) = view.window() else {
+        return;
+    };
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = native.standardWindowButton(kind) {
+            button.setHidden(hidden);
+        }
+    }
+    if !hidden && !window.is_fullscreen() {
+        // AppKit resets the buttons to its default inset when it lays them out again.
+        window.set_traffic_light_position(traffic_light_position());
+    }
+}
+
 /// The height of AppKit's own standard-window-button frame, which is what the
 /// lights are drawn inside. It does not move with the bar's height.
 pub(crate) const TRAFFIC_LIGHT_BUTTON_H: f32 = 14.;

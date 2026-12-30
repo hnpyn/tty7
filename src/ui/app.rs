@@ -467,6 +467,8 @@ pub(crate) fn hover_sheet(id: &'static str, flag: &Rc<Cell<bool>>) -> gpui::Stat
 fn floating_chrome_hold(flag: &Rc<Cell<bool>>) -> gpui::Div {
     let flag_sheet = flag.clone();
     let flag_band = flag.clone();
+    #[cfg(target_os = "macos")]
+    let flag_move = flag.clone();
     div()
         .absolute()
         .top_0()
@@ -485,6 +487,19 @@ fn floating_chrome_hold(flag: &Rc<Cell<bool>>) -> gpui::Div {
                         window.defer(cx, |window, _cx| window.refresh());
                     }
                 },
+                #[cfg(target_os = "macos")]
+                move |bounds, _, window, _| {
+                    // A jump straight off the trigger may schedule no frame to hide the native buttons.
+                    window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, window, _| {
+                        if phase.capture()
+                            && !bounds.contains(&ev.position)
+                            && flag_move.replace(false)
+                        {
+                            window.refresh();
+                        }
+                    });
+                },
+                #[cfg(not(target_os = "macos"))]
                 |_, _, _, _| {},
             )
             .absolute()
@@ -1134,15 +1149,12 @@ pub struct Tty7App {
     pub(crate) editor: crate::ui::code_editor::EditorPanelState,
     pub(crate) sidebar_width: Rc<Cell<f32>>,
     pub(crate) sidebar_dragging: Rc<Cell<bool>>,
-    /// Whether the pointer is over the sidebar and over the tab strip. With
-    /// `auto_hide_titlebar_buttons` on, the chrome tiles in each — new tab and
-    /// the panel toggles — are painted only while its own flag is set, so a
-    /// window nobody is pointing at carries no buttons at all. The right
-    /// panel's own title bar is the exception: its tiles are always painted
-    /// while the panel is open. Written by [`hover_sheet`]; nobody reads them
-    /// while the setting is off.
+    /// Sidebar hover reveals its tiles when `auto_hide_titlebar_buttons` is on.
     pub(crate) sidebar_chrome_hover: Rc<Cell<bool>>,
+    /// The floating strip follows hover even when `auto_hide_titlebar_buttons` is off.
     pub(crate) strip_chrome_hover: Rc<Cell<bool>>,
+    #[cfg(target_os = "macos")]
+    traffic_lights_hidden: bool,
     /// How much width a settings row will actually get, measured once per
     /// render. `settings_row` is called from page builders that never see the
     /// window, and the answer differs per page — the SSH page spends a host
@@ -1868,6 +1880,8 @@ impl Tty7App {
             sidebar_dragging: Rc::new(Cell::new(false)),
             sidebar_chrome_hover: Rc::new(Cell::new(false)),
             strip_chrome_hover: Rc::new(Cell::new(false)),
+            #[cfg(target_os = "macos")]
+            traffic_lights_hidden: false,
             settings_row_width: Cell::new(f32::MAX),
             settings_viewport_w: Cell::new(f32::MAX),
             settings_hit_anchored: Cell::new(false),
@@ -9940,6 +9954,20 @@ impl Render for Tty7App {
         // One sheet, after the grips. The strip must not also carry one, or
         // the two fight over this flag the moment a grip occludes the inner.
         let external_hover_sheet = floating_title && self.strip_chrome_hover.get();
+        #[cfg(target_os = "macos")]
+        {
+            // A fill document covers the edge trigger and reserves its own traffic-light inset.
+            let hidden = floating_title
+                && !rail
+                && !external_hover_sheet
+                && overlays.is_empty()
+                && !window.is_fullscreen();
+            if self.traffic_lights_hidden != hidden {
+                #[cfg(not(test))]
+                crate::ui::theme::set_traffic_lights_hidden(window, hidden);
+                self.traffic_lights_hidden = hidden;
+            }
+        }
         // A single pane, a zoomed pane, and a drag in flight draw no overlay.
         // The overlay occludes, so one of those would cover the first line of
         // text, drag a pane that is not a split, or eat a drop on the top edge.
@@ -12305,13 +12333,7 @@ mod floating_title_grip_tests {
         )
     }
 
-    /// A point on the pane's top edge, just left of its grip.
-    ///
-    /// Inside the 6px strip that summons the bar, and far enough into the
-    /// column to sit on the bar's hover sheet once the bar is open. The
-    /// column's left padding is the traffic-light lead, which is title-bar
-    /// drag surface and not part of that sheet, so a point there dismisses
-    /// the bar instead of keeping it.
+    /// Stay inside the bar's 6px trigger but clear of the grip that intercepts it.
     fn beside_grip(pane: Bounds<Pixels>, grip: Bounds<Pixels>) -> Point<Pixels> {
         let at = point(
             (grip.origin.x - px(4.)).max(pane.origin.x + px(1.)),
@@ -12398,6 +12420,59 @@ mod floating_title_grip_tests {
             "the edge trigger is the bar's stand-in, not its companion"
         );
         at
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn traffic_lights_follow_the_float_only_with_the_rail_collapsed(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = super::test_window::harness_with_tabs(cx, 1);
+        app.update_in(&mut vcx, |app, _, cx| app.toggle_left_panel(cx));
+        vcx.run_until_parked();
+        let hidden =
+            |vcx: &VisualTestContext| app.read_with(vcx, |app, _| app.traffic_lights_hidden);
+        assert!(hidden(&vcx));
+        hover(&mut vcx, point(px(24.), px(2.)));
+        assert!(bar_open(&mut vcx));
+        assert!(!hidden(&vcx));
+        hover(&mut vcx, point(px(24.), px(super::TITLE_STRIP_CENTRE)));
+        assert!(!hidden(&vcx));
+        hover(&mut vcx, point(px(24.), px(100.)));
+        assert!(hidden(&vcx));
+        hover(&mut vcx, point(px(250.), px(2.)));
+        assert!(!hidden(&vcx));
+        hover(&mut vcx, point(px(250.), px(140.)));
+        assert!(hidden(&vcx));
+
+        for expected in [false, true] {
+            vcx.update(|window, _| {
+                window.toggle_fullscreen();
+                window.refresh();
+            });
+            vcx.run_until_parked();
+            assert_eq!(hidden(&vcx), expected);
+        }
+        app.update_in(&mut vcx, |app, _, cx| app.toggle_left_panel(cx));
+        vcx.run_until_parked();
+        assert!(!hidden(&vcx));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_fill_document_keeps_the_traffic_lights_reachable(cx: &mut TestAppContext) {
+        use crate::core::config::DocumentLayout;
+
+        let (app, mut vcx, _streams) = split(cx, gpui::Axis::Horizontal, true);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_code_panel(window, cx);
+            app.set_document_layout(DocumentLayout::Fill, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!app.read_with(&vcx, |app, _| app.traffic_lights_hidden));
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.set_document_layout(DocumentLayout::Dock, cx);
+        });
+        vcx.run_until_parked();
+        assert!(app.read_with(&vcx, |app, _| app.traffic_lights_hidden));
     }
 
     #[gpui::test]
